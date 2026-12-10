@@ -142,6 +142,11 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
 
   const [analysisMode, setAnalysisMode] = useState<'window' | 'wiener'>('window');
   const [snr, setSnr] = useState<number>(100);
+  const [wienerInfo, setWienerInfo] = useState<{
+    windowCount: number;
+    sampleRateHz: number;
+    unavailableReason: string | null;
+  } | null>(null);
   const [fftData, setFftData] = useState<{
     frequencies: Float64Array;
     setpointAmplitudes: Float32Array;
@@ -165,6 +170,13 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
     endS: number;
     stepResponses: { t: number[]; y: number[] }[];
     wienerStep?: Float32Array;
+    wienerStepResponse?: {
+      timeS: Float64Array;
+      meanResponse: Float64Array;
+      windowCount: number;
+      sampleRateHz: number;
+      unavailableReason?: string;
+    };
     fftFrequencies?: Float64Array;
     fftSetpointAmplitudes?: Float32Array;
     fftActualAmplitudes?: Float32Array;
@@ -187,6 +199,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
     setActiveAxis(config.axes[0].id);
     setMetrics(null);
     setFftData(null);
+    setWienerInfo(null);
   }, [activeLoop]);
 
   const checkTopicsExist = useCallback((loop: LoopType) => {
@@ -433,6 +446,13 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
         setFftData(null);
       }
       setErrorMsg(null);
+      setWienerInfo(cached.wienerStepResponse
+        ? {
+            windowCount: cached.wienerStepResponse.windowCount,
+            sampleRateHz: cached.wienerStepResponse.sampleRateHz,
+            unavailableReason: cached.wienerStepResponse.unavailableReason ?? null,
+          }
+        : null);
 
       // A. 繪製對齊圖表
       if (containerRef.current) {
@@ -519,20 +539,26 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
       const setpoint = result.setpointAligned;
       const actual = result.actualAligned;
 
-      let stepResponses = [];
-      if (analysisMode === 'wiener' && result.wienerStep) {
-        const avgDtSec = (timestamps[timestamps.length - 1] - timestamps[0]) / (timestamps.length - 1) / 1e6;
-        const windowSec = activeLoop === 'position' || activeLoop === 'velocity' ? 1.5 : 0.8;
-        const limitSamples = Math.min(result.wienerStep.length, Math.ceil(windowSec / avgDtSec));
-        const tWiener = [];
-        const yWiener = [];
-        for (let i = 0; i < limitSamples; i++) {
-          tWiener.push(i * avgDtSec);
-          yWiener.push(result.wienerStep[i]);
+      let stepResponses: { t: number[]; y: number[] }[] = [];
+      if (analysisMode === 'wiener') {
+        // 視窗化 Wiener（flight-review-rs 移植）：只畫合格窗口的平均階躍響應，
+        // 不合格時 stepResponses 為空，並把原因顯示在圖表區（見下方 overlay）。
+        const w = result.wienerStepResponse;
+        if (w && w.windowCount > 0) {
+          stepResponses = [{ t: Array.from(w.timeS), y: Array.from(w.meanResponse) }];
         }
-        stepResponses = [{ t: tWiener, y: yWiener }];
+        setWienerInfo(
+          w
+            ? {
+                windowCount: w.windowCount,
+                sampleRateHz: w.sampleRateHz,
+                unavailableReason: w.unavailableReason ?? null,
+              }
+            : null
+        );
       } else {
         stepResponses = extractStepResponses(timestamps, setpoint, actual, activeLoop);
+        setWienerInfo(null);
       }
 
       let rating = 'Poor (欠佳)';
@@ -581,6 +607,15 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
         endS,
         stepResponses,
         wienerStep: result.wienerStep,
+        wienerStepResponse: result.wienerStepResponse
+          ? {
+              timeS: result.wienerStepResponse.timeS,
+              meanResponse: result.wienerStepResponse.meanResponse,
+              windowCount: result.wienerStepResponse.windowCount,
+              sampleRateHz: result.wienerStepResponse.sampleRateHz,
+              unavailableReason: result.wienerStepResponse.unavailableReason,
+            }
+          : undefined,
         fftFrequencies: result.fftFrequencies,
         fftSetpointAmplitudes: result.fftSetpointAmplitudes,
         fftActualAmplitudes: result.fftActualAmplitudes
@@ -795,7 +830,12 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
               </div>
               {analysisMode === 'wiener' && (
                 <div className={styles.snrSliderContainer}>
-                  <span className={styles.sliderLabel}>SNR: {snr}</span>
+                  <span
+                    className={styles.sliderLabel}
+                    title="SNR=100 時等於 flight-review-rs 的預設 noise floor（最大功率的 0.1%）；SNR 越大正則化越弱、越小越強"
+                  >
+                    SNR: {snr}
+                  </span>
                   <input
                     type="range"
                     min="10"
@@ -840,6 +880,11 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
                     ? (state.language === 'en' ? 'Estimated Step Response (Wiener Deconvolution)' : '估算之階躍響應 (維納反褶積法)')
                     : (state.language === 'en' ? 'Normalized Step Response Envelope' : '正規化階躍響應包絡圖')}
                 </div>
+                {analysisMode === 'wiener' && wienerInfo && wienerInfo.windowCount > 0 && (
+                  <div style={{ fontSize: '11px', color: '#38bdf8', padding: '4px 8px' }}>
+                    {`flight-review-rs port · ${wienerInfo.windowCount} qualified windows · ${wienerInfo.sampleRateHz.toFixed(0)} Hz`}
+                  </div>
+                )}
                 <div className={styles.chartWrapper}>
                   {isCalculating && (
                     <div className={styles.chartOverlay}>
@@ -849,7 +894,9 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
                   {metrics && !metrics.hasSteps && (
                     <div className={styles.chartOverlay} style={{ backgroundColor: 'rgba(9, 13, 22, 0.75)' }}>
                       <div style={{ color: '#64748b', fontSize: '12px', fontStyle: 'italic' }}>
-                        {state.language === 'en' ? 'No clear step inputs detected in this range' : '在此時間區間內未偵測到顯著的階躍指令'}
+                        {analysisMode === 'wiener' && wienerInfo?.unavailableReason
+                          ? wienerInfo.unavailableReason
+                          : state.language === 'en' ? 'No clear step inputs detected in this range' : '在此時間區間內未偵測到顯著的階躍指令'}
                       </div>
                     </div>
                   )}

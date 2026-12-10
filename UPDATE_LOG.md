@@ -4,6 +4,27 @@
 
 ---
 
+## [Branch: 1211_wiener_step_response_port] (基於 `main` 分支切出)
+* **日期**：2026-12-11
+* **更新狀態**：已完成開發 / 準備合併 (Bump version to `0.2.3`)
+* **更新項目明細**：
+  * **🎯 視窗化 Wiener 階躍響應移植自 flight-review-rs (mathUtils & fft)**：
+    * **演算法對齊**：將 PX4 `flight-review-rs` 的 `pid_step_response.rs` / `dsp.rs` 移植為 TypeScript（`analyzeWindowedWienerStepResponse`）。1.0 秒窗口、每 0.5 秒跳一次、去均值、Hann 窗（分母為 n，與 Rust 一致）、FFT 後以 `H(f) = Y·conj(X) / (|X|^2 + noise_floor)` 做 Wiener 反褶積，noise floor 為最大功率的 0.1%，再 IFFT 回脈衝響應、累加積分得到 0.5 秒階躍響應。
+    * **窗口篩選與平均**：只保留通過篩選的窗口（取樣率 ≥50 Hz、至少 3 個合格窗口、DC 有激勵、至少 25% 頻帶有激勵、每個 1/4 頻帶都有激勵、非因果能量 ≤20%、尾段收斂），合格窗口取平均，並產生 100×100 直方圖（時間 0–0.5 秒、振幅 -0.5–2.0）。
+    * **通用 FFT**：Rust 用 rustfft 可處理任意視窗長度，原有 `complexFFT` 只支援 2 的冪次方，因此在 `fft.ts` 新增 Float64 通用 `fftComplex` / `ifftComplex`（2 的冪次方走 Radix-2，否則走直接 DFT）。
+    * **舊版 Wiener 保留**：舊的 `estimateImpulseResponse` / `integrateImpulseResponse` 仍保留匯出，時域窗口法（Time Window）完全不受影響。
+  * **🐛 Lag 補償 Bug 修正 (ulogWorker)**：
+    * 舊版在 `ALIGN_PID_DATA` 中用 lag 補償「前」的 setpoint（`ySetAligned`）算 Wiener，新版一律改用 lag 補償後的 `ySetFinal`，避免相位延遲污染系統識別。
+  * **🖥️ 面板顯示 (PidResponsePanel & workerBridge & types)**：
+    * Wiener 模式改畫合格窗口的平均階躍響應，並在圖表上方顯示合格窗口數與取樣率；不合格時不再靜默顯示空圖，而是直接顯示原因（例如激勵不足或取樣率不足）。
+    * SNR 滑桿保留並重新對應：noise floor 係數 = `1e-3 × (100 / SNR)`，SNR=100 時等於 Rust 預設值，滑桿上有文字說明，不留無作用的控制項。
+  * **🧪 合成測試 (src/parser/__tests__/wienerStepResponse.test.ts，`npm run test:wiener`)**：
+    * 對照 Rust 測試：寬頻訊號增益 0.5 / 1.0 / 2.0 誤差 <8%（各 15 個窗口）；一階 50ms 系統在 50 / 100 / 250 Hz 下 RMSE 分別為 0.0560 / 0.0152 / 0.0513（門檻 <0.08）；常數與窄頻正弦訊號正確被拒絕；10 Hz 取樣、0.4 秒重疊、空資料也都有明確的拒絕原因。
+    * 真實 log（review.px4.io 下載，未提交進 repo）：四旋翼 110 秒 log 上 roll 14 個窗口、pitch 21 個窗口皆成功，階躍響應收斂到約 1.02 / 0.95；yaw 因激勵不足被正確拒絕。固定翼巡航 log 則因激勵不足或中位數取樣率 49.98 Hz（低於 50 Hz 門檻）被拒絕，屬於 Rust 演算法本身的保守篩選行為。
+  * **⚠️ 已知限制**：
+    * 直接 DFT 為 O(N²)，視窗通常數百點可接受；若未來視窗上千點，應改用混合基數 FFT 或先降採樣。
+    * 名目 50 Hz 的 log 實際中位數取樣率可能只有 49.98 Hz，會被 50 Hz 門檻拒絕（與 Rust 行為一致）；如需放寬門檻請另開議題決定。
+
 ## [Branch: 0828_custom_calc_euler_angles] (基於 `main` 分支切出)
 * **日期**：2026-08-28
 * **更新狀態**：已完成開發 / 準備合併 (Bump version to `0.2.3`)

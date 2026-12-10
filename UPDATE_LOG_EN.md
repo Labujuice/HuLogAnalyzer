@@ -4,6 +4,27 @@ This file is used to document and manage update items prior to every Merge Reque
 
 ---
 
+## [Branch: 1211_wiener_step_response_port] (Cut from main branch)
+* **Date**: 2026-12-11
+* **Status**: Completed / Pending Merge (Bump version to `0.2.3`)
+* **Changelog Details**:
+  * **🎯 Windowed Wiener Step Response Ported from flight-review-rs (mathUtils & fft)**:
+    * **Algorithm parity**: Ported PX4 `flight-review-rs` (`pid_step_response.rs` / `dsp.rs`) to TypeScript (`analyzeWindowedWienerStepResponse`). 1.0 s windows stepped every 0.5 s, mean removal, Hann window (denominator n, matching Rust), FFT, Wiener deconvolution `H(f) = Y·conj(X) / (|X|^2 + noise_floor)` with noise floor at 0.1% of max power, then IFFT to impulse response and cumulative integration to a 0.5 s step response.
+    * **Window screening & averaging**: Only windows passing screening are kept (sample rate >= 50 Hz, at least 3 qualified windows, DC excited, at least 25% of bins excited, every quarter-band excited, noncausal energy <= 20%, settling tail); qualified windows are averaged, and a 100x100 histogram is produced (time 0-0.5 s, amplitude -0.5 to 2.0).
+    * **General FFT**: Rust uses rustfft for arbitrary window lengths, while the existing `complexFFT` only supports powers of two, so `fft.ts` now has Float64 `fftComplex` / `ifftComplex` (Radix-2 fast path for powers of two, direct DFT otherwise).
+    * **Legacy Wiener kept**: The old `estimateImpulseResponse` / `integrateImpulseResponse` remain exported, and the Time Window mode is untouched.
+  * **🐛 Lag Compensation Bug Fix (ulogWorker)**:
+    * The old `ALIGN_PID_DATA` computed Wiener from the pre-lag-compensation setpoint (`ySetAligned`); it now always uses the lag-compensated setpoint (`ySetFinal`), so phase lag no longer pollutes system identification.
+  * **🖥️ Panel Display (PidResponsePanel & workerBridge & types)**:
+    * Wiener mode now plots the mean step response of qualified windows and shows the qualified window count and sample rate above the chart; when no window qualifies, the reason is shown instead of a silent empty chart.
+    * The SNR slider is kept and remapped: noise floor factor = `1e-3 × (100 / SNR)`; SNR=100 equals the Rust default, with an explanatory tooltip, so there is no dead control.
+  * **🧪 Synthetic Tests (src/parser/__tests__/wienerStepResponse.test.ts, `npm run test:wiener`)**:
+    * Mirrors the Rust tests: broadband identity at gains 0.5 / 1.0 / 2.0 within 8% (15 windows each); first-order 50 ms system at 50 / 100 / 250 Hz with RMSE 0.0560 / 0.0152 / 0.0513 (threshold < 0.08); constant and narrowband sine signals correctly rejected; 10 Hz sampling, 0.4 s overlap, and empty data rejected with explicit reasons.
+    * Real logs (downloaded from review.px4.io, not committed): on a 110 s quadrotor log, roll (14 windows) and pitch (21 windows) succeed, with step responses settling at ~1.02 / 0.95; yaw is correctly rejected for insufficient excitation. Fixed-wing cruise logs are rejected for insufficient excitation or a median sample rate of 49.98 Hz (below the 50 Hz threshold), which is the Rust algorithm's own conservative screening.
+  * **⚠️ Known Limitations**:
+    * The direct DFT is O(N^2); windows are typically a few hundred points, which is acceptable, but windows over a thousand points should switch to a mixed-radix FFT or pre-downsampling.
+    * A nominally 50 Hz log can measure a 49.98 Hz median sample rate and be rejected by the 50 Hz threshold (same behavior as Rust); relaxing the threshold needs a separate decision.
+
 ## [Branch: 0828_custom_calc_euler_angles] (Cut from main branch)
 * **Date**: 2026-08-28
 * **Status**: Completed / Pending Merge (Bump version to `0.2.3`)

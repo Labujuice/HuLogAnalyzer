@@ -1,7 +1,7 @@
 /**
  * 進階數學與訊號處理工具模組
  */
-import { largestPowerOfTwo, complexFFT, complexIFFT, applyHanningWindow, detrend } from './fft';
+import { largestPowerOfTwo, complexFFT, complexIFFT, applyHanningWindow, detrend, fftComplex, ifftComplex } from './fft';
 
 
 /**
@@ -273,5 +273,482 @@ export function integrateImpulseResponse(
   }
 
   return stepResponse;
+}
+
+// ===========================================================================
+// 視窗化 Wiener 階躍響應（移植自 PX4/flight-review-rs）
+// ===========================================================================
+//
+// 來源：flight-review-rs
+// `crates/converter/src/signal_processing/pid_step_response.rs`
+// 搭配 `crates/converter/src/signal_processing/dsp.rs`
+// （median_sample_rate、resample_covered_window、hanning_window）。
+//
+// 與本檔舊版 estimateImpulseResponse 的差異：
+//   舊版：整段訊號一次 FFT（截斷到最大 2 的冪次方），先對輸入/輸出微分去直流，
+//         正則化是 1/SNR，沒有分窗口、平均、直方圖與任何篩選。
+//   新版：1.0 秒窗口、每 0.5 秒跳一次，每個窗口去均值、加 Hann 窗、做 FFT，
+//         以 H(f) = Y·conj(X) / (|X|^2 + noise_floor) 做 Wiener 反褶積，
+//         noise_floor = max|X|^2 × 1e-3（SNR=100 時的預設值），
+//         再 IFFT 回脈衝響應、累加積分得 0.5 秒階躍響應，
+//         只保留通過激勵 / 非因果 / 收斂篩選的窗口，取平均並做 100×100 直方圖。
+//   另外修正一個舊版 bug：worker 之前是用 lag 補償「前」的 setpoint 算 Wiener，
+//   新版一律用 lag 補償後的 setpoint（見 ulogWorker.ts ALIGN_PID_DATA）。
+//
+// SNR 滑桿對應：noiseFloorFactor = 1e-3 × (100 / snr)，
+//   snr=100 時等於 Rust 的固定值，snr 越大正則化越弱、snr 越小越強，
+//   與舊版「SNR 越大越乾淨」的方向一致。
+
+export interface WienerStepResponse {
+  /** 階躍響應時間軸（秒），0 ~ 0.5 */
+  timeS: Float64Array;
+  /** 合格窗口的平均階躍響應（無量綱增益，未做端點正規化） */
+  meanResponse: Float64Array;
+  /** 通過篩選的窗口數 */
+  windowCount: number;
+  /** 實際使用的取樣率（Hz，取 setpoint 與實測兩者較小者） */
+  sampleRateHz: number;
+  /** 直方圖時間軸中心點（100 格，0 ~ 0.5 秒） */
+  histogramTimeBins: Float64Array;
+  /** 直方圖振幅軸中心點（100 格，-0.5 ~ 2.0） */
+  histogramAmplitudeBins: Float64Array;
+  /** 直方圖計數，row-major：counts[timeIdx * 100 + ampIdx] */
+  histogramCounts: Uint32Array;
+}
+
+export type WienerStepResponseOutcome =
+  | { ok: true; response: WienerStepResponse }
+  | { ok: false; reason: string };
+
+export interface WienerStepResponseInput {
+  /** 微秒時間戳，必須嚴格遞增 */
+  timestampsUs: Float64Array;
+  values: Float32Array | Float64Array;
+}
+
+const WIENER_WINDOW_DURATION_S = 1.0;
+const WIENER_STEP_DURATION_S = 0.5;
+const WIENER_RESPONSE_DURATION_S = 0.5;
+const WIENER_MIN_SAMPLE_RATE_HZ = 50.0;
+const WIENER_MIN_WINDOWS = 3;
+const WIENER_NOISE_FLOOR_FACTOR = 1e-3;
+const WIENER_MIN_EXCITED_BIN_FRACTION = 0.25;
+const WIENER_EXCITED_POWER_FRACTION = 0.01;
+const WIENER_MAX_NONCAUSAL_ENERGY_FRACTION = 0.2;
+const WIENER_HIST_TIME_BINS = 100;
+const WIENER_HIST_AMP_BINS = 100;
+const WIENER_HIST_AMP_MIN = -0.5;
+const WIENER_HIST_AMP_MAX = 2.0;
+
+/** 將 UI 的 SNR 滑桿（10~500，預設 100）換算為 Rust 的 noise floor 係數。 */
+export function wienerNoiseFloorFactorFromSnr(snr: number): number {
+  const clamped = Number.isFinite(snr) ? Math.min(500, Math.max(10, snr)) : 100;
+  return WIENER_NOISE_FLOOR_FACTOR * (100 / clamped);
+}
+
+/** Rust dsp::median_sample_rate：中位數 dt 的倒數；時間戳不合法時回傳 0。 */
+function medianSampleRate(timestampsS: Float64Array): number {
+  const n = timestampsS.length;
+  if (n < 2) return 0;
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(timestampsS[i])) return 0;
+  }
+  const dts: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    const dt = timestampsS[i + 1] - timestampsS[i];
+    if (dt <= 0) return 0;
+    dts.push(dt);
+  }
+  if (dts.length === 0) return 0;
+  dts.sort((a, b) => a - b);
+  const medianDt = dts[Math.floor(dts.length / 2)];
+  return medianDt > 0 ? 1 / medianDt : 0;
+}
+
+/** 在已排序的 (t, v) 序列中，找出第一個 t > value 的索引（Rust partition_point）。 */
+function partitionPointGreater(timestampsS: Float64Array, value: number): number {
+  let lo = 0;
+  let hi = timestampsS.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (timestampsS[mid] <= value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Rust dsp::resample_uniform：線性插值到均勻網格。 */
+function resampleUniform(
+  timestampsS: Float64Array,
+  values: Float64Array,
+  sampleRate: number,
+  tStart: number,
+  tEnd: number
+): Float64Array {
+  if (timestampsS.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) {
+    return new Float64Array(0);
+  }
+  const dt = 1 / sampleRate;
+  const n = Math.floor((tEnd - tStart) / dt) + 1;
+  const result = new Float64Array(n);
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    const t = tStart + i * dt;
+    while (j + 1 < timestampsS.length && timestampsS[j + 1] <= t) j++;
+    if (j + 1 >= timestampsS.length) {
+      result[i] = values[values.length - 1];
+    } else if (t <= timestampsS[j]) {
+      result[i] = values[j];
+    } else {
+      const t0 = timestampsS[j];
+      const t1 = timestampsS[j + 1];
+      const frac = (t - t0) / (t1 - t0);
+      result[i] = values[j] + frac * (values[j + 1] - values[j]);
+    }
+  }
+  return result;
+}
+
+/**
+ * Rust dsp::resample_covered_window：只接受完全覆蓋、無缺值、
+ * 無過大間隙（> 2.5 / sourceRate）且局部密度 ≥ 80% 的窗口。
+ */
+function resampleCoveredWindow(
+  timestampsS: Float64Array,
+  values: Float64Array,
+  sourceRate: number,
+  targetRate: number,
+  tStart: number,
+  samples: number
+): Float64Array | null {
+  if (
+    samples < 2 ||
+    !Number.isFinite(sourceRate) || sourceRate <= 0 ||
+    !Number.isFinite(targetRate) || targetRate <= 0 ||
+    !Number.isFinite(tStart)
+  ) {
+    return null;
+  }
+  const tEnd = tStart + (samples - 1) / targetRate;
+  // Rust: start = partition_point(t <= t_start) - 1，
+  // end = partition_point(t < t_end)，covered = data[start..=end]（含 end）。
+  const startIdx = partitionPointGreater(timestampsS, tStart) - 1;
+  if (startIdx < 0) return null;
+  let lo = 0;
+  let hi = timestampsS.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (timestampsS[mid] < tEnd) lo = mid + 1;
+    else hi = mid;
+  }
+  const endIdx = lo; // 第一個 t >= tEnd 的索引，即 Rust 的 end
+  if (endIdx >= timestampsS.length) return null;
+  const coveredStart = startIdx;
+  const coveredEnd = endIdx; // inclusive
+  for (let i = coveredStart; i <= coveredEnd; i++) {
+    if (!Number.isFinite(timestampsS[i]) || !Number.isFinite(values[i])) return null;
+  }
+  for (let i = coveredStart; i < coveredEnd; i++) {
+    const gap = timestampsS[i + 1] - timestampsS[i];
+    if (gap <= 0 || gap > 2.5 / sourceRate) return null;
+  }
+  if (coveredEnd - coveredStart < (tEnd - tStart) * sourceRate * 0.8) return null;
+  const resampled = resampleUniform(
+    timestampsS.subarray(coveredStart, coveredEnd + 1),
+    values.subarray(coveredStart, coveredEnd + 1),
+    targetRate,
+    tStart,
+    tEnd + 0.5 / targetRate
+  );
+  if (resampled.length < samples) return null;
+  return resampled.subarray(0, samples);
+}
+
+/** Rust dsp::hanning_window：w_i = 0.5 * (1 - cos(2πi / n))，注意分母是 n 不是 n-1。 */
+function hanningWindowRust(n: number): Float64Array {
+  const w = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    w[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / n));
+  }
+  return w;
+}
+
+/** 單一窗口的 Wiener 反褶積 + 積分階躍響應（Rust wiener_step_response）。不通過篩選時回傳 null。 */
+function wienerWindowStep(
+  input: Float64Array,
+  output: Float64Array,
+  hann: Float64Array,
+  noiseFloorFactor: number,
+  responseLen: number
+): Float64Array | null {
+  const fftLen = input.length;
+  if (
+    fftLen < 4 ||
+    output.length !== fftLen ||
+    hann.length !== fftLen ||
+    responseLen === 0
+  ) {
+    return null;
+  }
+  for (let i = 0; i < fftLen; i++) {
+    if (!Number.isFinite(input[i]) || !Number.isFinite(output[i]) || !Number.isFinite(hann[i])) {
+      return null;
+    }
+  }
+  let inputMean = 0;
+  let outputMean = 0;
+  for (let i = 0; i < fftLen; i++) {
+    inputMean += input[i];
+    outputMean += output[i];
+  }
+  inputMean /= fftLen;
+  outputMean /= fftLen;
+
+  const xReal = new Float64Array(fftLen);
+  const xImag = new Float64Array(fftLen);
+  const yReal = new Float64Array(fftLen);
+  const yImag = new Float64Array(fftLen);
+  for (let i = 0; i < fftLen; i++) {
+    xReal[i] = (input[i] - inputMean) * hann[i];
+    yReal[i] = (output[i] - outputMean) * hann[i];
+  }
+  const x = fftComplex(xReal, xImag);
+  const y = fftComplex(yReal, yImag);
+
+  let maxPower = 0;
+  for (let k = 0; k < fftLen; k++) {
+    const p = x.real[k] * x.real[k] + x.imag[k] * x.imag[k];
+    if (p > maxPower) maxPower = p;
+  }
+  if (maxPower < 1e-30) return null;
+  const noiseFloor = maxPower * noiseFloorFactor;
+
+  // 激勵篩選：DC 要有激勵、至少 25% 正頻率 bin 有激勵、每個 1/4 頻帶都要有激勵。
+  const positivePower: number[] = [];
+  for (let k = 1; k <= fftLen / 2; k++) {
+    positivePower.push(x.real[k] * x.real[k] + x.imag[k] * x.imag[k]);
+  }
+  const excited = (p: number) => p >= maxPower * WIENER_EXCITED_POWER_FRACTION;
+  const dcPower = x.real[0] * x.real[0] + x.imag[0] * x.imag[0];
+  if (dcPower < maxPower * WIENER_EXCITED_POWER_FRACTION) return null;
+  if (
+    positivePower.filter(excited).length <
+    positivePower.length * WIENER_MIN_EXCITED_BIN_FRACTION
+  ) {
+    return null;
+  }
+  const chunkSize = Math.ceil(positivePower.length / 4);
+  for (let s = 0; s < positivePower.length; s += chunkSize) {
+    if (!positivePower.slice(s, s + chunkSize).some(excited)) return null;
+  }
+
+  const hReal = new Float64Array(fftLen);
+  const hImag = new Float64Array(fftLen);
+  for (let k = 0; k < fftLen; k++) {
+    const denom = x.real[k] * x.real[k] + x.imag[k] * x.imag[k] + noiseFloor;
+    hReal[k] = (y.real[k] * x.real[k] + y.imag[k] * x.imag[k]) / denom;
+    hImag[k] = (y.imag[k] * x.real[k] - y.real[k] * x.imag[k]) / denom;
+  }
+  const h = ifftComplex(hReal, hImag);
+
+  // 非因果能量檢查：Rust 是對未縮放的 IFFT 算能量，比例與縮放無關，
+  // 這裡直接用已縮放（1/N）的 h 算比例，等價；<1e-30 的絕對門檻則換算回未縮放。
+  let totalEnergy = 0;
+  let noncausalEnergy = 0;
+  for (let k = 0; k < fftLen; k++) {
+    const e = h.real[k] * h.real[k] + h.imag[k] * h.imag[k];
+    totalEnergy += e;
+    if (k >= fftLen / 2) noncausalEnergy += e;
+  }
+  const totalEnergyUnscaled = totalEnergy * fftLen * fftLen;
+  if (
+    !Number.isFinite(totalEnergy) ||
+    totalEnergyUnscaled < 1e-30 ||
+    noncausalEnergy > totalEnergy * WIENER_MAX_NONCAUSAL_ENERGY_FRACTION
+  ) {
+    return null;
+  }
+
+  const respLen = Math.min(responseLen, fftLen);
+  const step = new Float64Array(respLen);
+  let cumsum = 0;
+  for (let i = 0; i < respLen; i++) {
+    const impulseVal = h.real[i];
+    if (!Number.isFinite(impulseVal)) return null;
+    cumsum += impulseVal;
+    step[i] = cumsum;
+  }
+
+  let peak = 0;
+  for (let i = 0; i < respLen; i++) {
+    const a = Math.abs(step[i]);
+    if (a > peak) peak = a;
+  }
+  const tailStart = Math.floor((respLen * 4) / 5);
+  let tailMin = Infinity;
+  let tailMax = -Infinity;
+  for (let i = tailStart; i < respLen; i++) {
+    if (step[i] < tailMin) tailMin = step[i];
+    if (step[i] > tailMax) tailMax = step[i];
+  }
+  if (!Number.isFinite(peak) || peak < 1e-10 || tailMax - tailMin > 0.2 * peak) {
+    return null;
+  }
+  return step;
+}
+
+function buildHistogram(
+  allResponses: Float64Array[],
+  respLen: number,
+  timeS: Float64Array
+): {
+  timeBins: Float64Array;
+  amplitudeBins: Float64Array;
+  counts: Uint32Array;
+} {
+  const timeBinWidth = WIENER_RESPONSE_DURATION_S / WIENER_HIST_TIME_BINS;
+  const ampBinWidth =
+    (WIENER_HIST_AMP_MAX - WIENER_HIST_AMP_MIN) / WIENER_HIST_AMP_BINS;
+  const timeBins = new Float64Array(WIENER_HIST_TIME_BINS);
+  const amplitudeBins = new Float64Array(WIENER_HIST_AMP_BINS);
+  for (let i = 0; i < WIENER_HIST_TIME_BINS; i++) {
+    timeBins[i] = (i + 0.5) * timeBinWidth;
+  }
+  for (let i = 0; i < WIENER_HIST_AMP_BINS; i++) {
+    amplitudeBins[i] = WIENER_HIST_AMP_MIN + (i + 0.5) * ampBinWidth;
+  }
+  const counts = new Uint32Array(WIENER_HIST_TIME_BINS * WIENER_HIST_AMP_BINS);
+  for (const resp of allResponses) {
+    for (let i = 0; i < respLen && i < timeS.length; i++) {
+      const ti = Math.floor(timeS[i] / timeBinWidth);
+      const ai = Math.floor((resp[i] - WIENER_HIST_AMP_MIN) / ampBinWidth);
+      if (
+        ti >= 0 && ti < WIENER_HIST_TIME_BINS &&
+        ai >= 0 && ai < WIENER_HIST_AMP_BINS
+      ) {
+        counts[ti * WIENER_HIST_AMP_BINS + ai] += 1;
+      }
+    }
+  }
+  return { timeBins, amplitudeBins, counts };
+}
+
+/**
+ * 視窗化 Wiener 階躍響應分析（移植自 flight-review-rs analyze_axis）。
+ * 輸入為原始 (時間戳微秒, 值) 序列，內部自行重採樣到共同網格。
+ * 成功時回傳平均階躍響應與直方圖；失敗時回傳 ok:false 與原因（非例外），
+ * 呼叫端應把原因顯示給使用者，而不是靜默顯示空圖。
+ */
+export function analyzeWindowedWienerStepResponse(
+  setpoint: WienerStepResponseInput,
+  actual: WienerStepResponseInput,
+  options?: { snr?: number }
+): WienerStepResponseOutcome {
+  const noiseFloorFactor = wienerNoiseFloorFactorFromSnr(options?.snr ?? 100);
+  const toSeconds = (input: WienerStepResponseInput): { t: Float64Array; v: Float64Array } => {
+    const t = new Float64Array(input.timestampsUs.length);
+    for (let i = 0; i < t.length; i++) t[i] = input.timestampsUs[i] / 1e6;
+    return { t, v: new Float64Array(input.values) };
+  };
+  const sp = toSeconds(setpoint);
+  const gy = toSeconds(actual);
+
+  if (sp.t.length < 2 || gy.t.length < 2) {
+    return {
+      ok: false,
+      reason: `not enough data: ${sp.t.length} rate-setpoint samples and ${gy.t.length} measured-rate samples; need at least 2 of each`,
+    };
+  }
+  const setpointRate = medianSampleRate(sp.t);
+  const gyroRate = medianSampleRate(gy.t);
+  const sampleRate = Math.min(setpointRate, gyroRate);
+  if (!Number.isFinite(sampleRate) || sampleRate < WIENER_MIN_SAMPLE_RATE_HZ * (1 - 1e-9)) {
+    return {
+      ok: false,
+      reason: `insufficient sampling or invalid timestamps: setpoint ${setpointRate.toFixed(2)} Hz, measured rate ${gyroRate.toFixed(2)} Hz; both need at least ${WIENER_MIN_SAMPLE_RATE_HZ.toFixed(0)} Hz`,
+    };
+  }
+
+  const tStart = Math.max(sp.t[0], gy.t[0]);
+  const tEnd = Math.min(sp.t[sp.t.length - 1], gy.t[gy.t.length - 1]);
+  if (tEnd - tStart < WIENER_WINDOW_DURATION_S) {
+    return {
+      ok: false,
+      reason: `insufficient overlapping data: ${Math.max(0, tEnd - tStart).toFixed(2)} s; need at least ${WIENER_WINDOW_DURATION_S.toFixed(1)} s`,
+    };
+  }
+
+  const windowSamples = Math.round(WIENER_WINDOW_DURATION_S * sampleRate);
+  const stepSamples = Math.round(WIENER_STEP_DURATION_S * sampleRate);
+  const responseSamples = Math.round(WIENER_RESPONSE_DURATION_S * sampleRate);
+  if (windowSamples < 4 || stepSamples === 0 || responseSamples === 0) {
+    return { ok: false, reason: 'sampling cannot form a usable analysis window' };
+  }
+
+  const hann = hanningWindowRust(windowSamples);
+  const allStepResponses: Float64Array[] = [];
+  let attemptedWindows = 0;
+  let coveredWindows = 0;
+  let offset = 0;
+  while (tStart + (offset + windowSamples - 1) / sampleRate <= tEnd) {
+    attemptedWindows += 1;
+    const start = tStart + offset / sampleRate;
+    const spWin = resampleCoveredWindow(sp.t, sp.v, setpointRate, sampleRate, start, windowSamples);
+    const gyWin = resampleCoveredWindow(gy.t, gy.v, gyroRate, sampleRate, start, windowSamples);
+    if (spWin && gyWin) {
+      coveredWindows += 1;
+      const step = wienerWindowStep(spWin, gyWin, hann, noiseFloorFactor, responseSamples);
+      if (step) allStepResponses.push(step);
+    }
+    offset += stepSamples;
+  }
+
+  if (allStepResponses.length < WIENER_MIN_WINDOWS) {
+    if (attemptedWindows < WIENER_MIN_WINDOWS) {
+      return {
+        ok: false,
+        reason: `only ${attemptedWindows} overlapping analysis windows; need at least ${WIENER_MIN_WINDOWS}`,
+      };
+    }
+    if (coveredWindows < WIENER_MIN_WINDOWS) {
+      return {
+        ok: false,
+        reason: `only ${coveredWindows} windows have contiguous finite setpoint and measured-rate data; need at least ${WIENER_MIN_WINDOWS}; gaps or unavailable values prevent analysis`,
+      };
+    }
+    return {
+      ok: false,
+      reason: `only ${allStepResponses.length} of ${coveredWindows} windows meet excitation and response-quality criteria; need at least ${WIENER_MIN_WINDOWS}; insufficient excitation or noncausal/unsettled responses cannot produce a useful estimate`,
+    };
+  }
+
+  let respLen = Infinity;
+  for (const r of allStepResponses) respLen = Math.min(respLen, r.length);
+  if (respLen === 0 || !Number.isFinite(respLen)) {
+    return { ok: false, reason: 'qualified windows contained no response samples' };
+  }
+  const meanResponse = new Float64Array(respLen);
+  for (const resp of allStepResponses) {
+    for (let i = 0; i < respLen; i++) meanResponse[i] += resp[i];
+  }
+  for (let i = 0; i < respLen; i++) meanResponse[i] /= allStepResponses.length;
+
+  const dt = 1 / sampleRate;
+  const timeS = new Float64Array(respLen);
+  for (let i = 0; i < respLen; i++) timeS[i] = i * dt;
+
+  const histogram = buildHistogram(allStepResponses, respLen, timeS);
+  return {
+    ok: true,
+    response: {
+      timeS,
+      meanResponse,
+      windowCount: allStepResponses.length,
+      sampleRateHz: sampleRate,
+      histogramTimeBins: histogram.timeBins,
+      histogramAmplitudeBins: histogram.amplitudeBins,
+      histogramCounts: histogram.counts,
+    },
+  };
 }
 

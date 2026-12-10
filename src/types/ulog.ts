@@ -99,7 +99,7 @@ export type WorkerResponse =
   | { type: 'TOPIC_DATA'; topicName: string; multiId: number; data: TopicTransferData }
   | { type: 'TOPIC_ERROR'; topicName: string; message: string }
   | { type: 'FFT_COMPLETE'; requestId: string; topicName: string; fieldName: string; frequencies: Float64Array; amplitudes: Float32Array }
-  | { type: 'PID_DATA_ALIGNED'; requestId: string; timestamps: Float64Array; setpointAligned: Float32Array; actualAligned: Float32Array; rmse: number; corr: number; lagUs: number; wienerStep?: Float32Array; fftFrequencies?: Float64Array; fftSetpointAmplitudes?: Float32Array; fftActualAmplitudes?: Float32Array }
+  | { type: 'PID_DATA_ALIGNED'; requestId: string; timestamps: Float64Array; setpointAligned: Float32Array; actualAligned: Float32Array; rmse: number; corr: number; lagUs: number; wienerStep?: Float32Array; wienerStepResponse?: { timeS: Float64Array; meanResponse: Float64Array; windowCount: number; sampleRateHz: number; histogramTimeBins: Float64Array; histogramAmplitudeBins: Float64Array; histogramCounts: Uint32Array; unavailableReason?: string }; fftFrequencies?: Float64Array; fftSetpointAmplitudes?: Float32Array; fftActualAmplitudes?: Float32Array }
   | { type: 'CUSTOM_CALC_COMPLETE'; requestId: string; outputId: string; timestamps: Float64Array; values: Float32Array }
   | { type: 'CALC_ERROR'; requestId: string; message: string };
 

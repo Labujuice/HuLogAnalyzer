@@ -109,6 +109,7 @@ export class ULogWorkerBridge {
               corr: resp.corr,
               lagUs: resp.lagUs,
               wienerStep: resp.wienerStep,
+              wienerStepResponse: resp.wienerStepResponse,
               fftFrequencies: resp.fftFrequencies,
               fftSetpointAmplitudes: resp.fftSetpointAmplitudes,
               fftActualAmplitudes: resp.fftActualAmplitudes
@@ -222,6 +223,16 @@ export class ULogWorkerBridge {
     corr: number;
     lagUs: number;
     wienerStep?: Float32Array;
+    wienerStepResponse?: {
+      timeS: Float64Array;
+      meanResponse: Float64Array;
+      windowCount: number;
+      sampleRateHz: number;
+      histogramTimeBins: Float64Array;
+      histogramAmplitudeBins: Float64Array;
+      histogramCounts: Uint32Array;
+      unavailableReason?: string;
+    };
     fftFrequencies?: Float64Array;
     fftSetpointAmplitudes?: Float32Array;
     fftActualAmplitudes?: Float32Array;

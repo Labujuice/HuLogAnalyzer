@@ -8,7 +8,7 @@
 import { ULogParser } from '../parser/ULogParser';
 import { lttbDownsample, getLttbIndices, sliceByTimeRange, quatToEuler } from '../parser/utils';
 import { computeFFTAmplitude } from '../parser/fft';
-import { computeRMSE, computeCorrelation, detectLagUs, interpolateSeries, estimateImpulseResponse, integrateImpulseResponse } from '../parser/mathUtils';
+import { computeRMSE, computeCorrelation, detectLagUs, interpolateSeries, analyzeWindowedWienerStepResponse } from '../parser/mathUtils';
 import { executeCustomCalculation } from '../parser/customCalcParser';
 import type { WorkerRequest, WorkerResponse } from '../types/ulog';
 
@@ -386,10 +386,42 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
         const rmse = computeRMSE(yAct, ySetFinal);
         const corr = computeCorrelation(yAct, ySetFinal);
 
-        // 4. 計算維納反褶積估計的階躍響應
+        // 4. 計算視窗化維納反褶積階躍響應（移植自 flight-review-rs）。
+        //    關鍵修正：舊版用 lag 補償「前」的 ySetAligned 算 Wiener，
+        //    新版一律用 lag 補償後的 ySetFinal，避免相位延遲污染系統識別。
         const snr = req.snr || 100;
-        const impulse = estimateImpulseResponse(ySetAligned, yAct, tRef, snr);
-        const wienerStep = integrateImpulseResponse(impulse);
+        const wienerOutcome = analyzeWindowedWienerStepResponse(
+          { timestampsUs: tRef, values: ySetFinal },
+          { timestampsUs: tRef, values: yAct },
+          { snr }
+        );
+        // 注意：TS 對 `!outcome.ok` / 三元運算子不做 discriminated union 縮小，
+        // 這裡一律用 `=== true` / `=== false` 判斷，否則取 .response / .reason 會報錯。
+        let wienerStepResponse;
+        if (wienerOutcome.ok === true) {
+          wienerStepResponse = {
+            timeS: wienerOutcome.response.timeS,
+            meanResponse: wienerOutcome.response.meanResponse,
+            windowCount: wienerOutcome.response.windowCount,
+            sampleRateHz: wienerOutcome.response.sampleRateHz,
+            histogramTimeBins: wienerOutcome.response.histogramTimeBins,
+            histogramAmplitudeBins: wienerOutcome.response.histogramAmplitudeBins,
+            histogramCounts: wienerOutcome.response.histogramCounts,
+          };
+        } else {
+          wienerStepResponse = {
+            timeS: new Float64Array(0),
+            meanResponse: new Float64Array(0),
+            windowCount: 0,
+            sampleRateHz: 0,
+            histogramTimeBins: new Float64Array(0),
+            histogramAmplitudeBins: new Float64Array(0),
+            histogramCounts: new Uint32Array(0),
+            unavailableReason: wienerOutcome.reason,
+          };
+        }
+        // 相容舊欄位：wienerStep 現在是平均階躍響應（0.5 秒內），供舊呼叫端使用。
+        const wienerStep = new Float32Array(wienerStepResponse.meanResponse);
 
         // 5. 計算頻域幅值頻譜 (FFT)
         const avgDtSec = (tRef[tRef.length - 1] - tRef[0]) / (tRef.length - 1) / 1e6;
@@ -413,6 +445,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
           corr,
           lagUs,
           wienerStep: wienerStepCopy,
+          wienerStepResponse,
           fftFrequencies: fftSet.frequencies,
           fftSetpointAmplitudes: fftSet.amplitudes,
           fftActualAmplitudes: fftAct.amplitudes
@@ -423,7 +456,12 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
           tRefCopy.buffer as ArrayBuffer,
           ySetFinalCopy.buffer as ArrayBuffer,
           yActCopy.buffer as ArrayBuffer,
-          wienerStepCopy.buffer as ArrayBuffer
+          wienerStepCopy.buffer as ArrayBuffer,
+          wienerStepResponse.timeS.buffer as ArrayBuffer,
+          (wienerStepResponse.meanResponse as Float64Array).buffer as ArrayBuffer,
+          wienerStepResponse.histogramTimeBins.buffer as ArrayBuffer,
+          wienerStepResponse.histogramAmplitudeBins.buffer as ArrayBuffer,
+          wienerStepResponse.histogramCounts.buffer as ArrayBuffer
         ];
         if (fftSet.frequencies.buffer) {
           transferables.push(fftSet.frequencies.buffer as ArrayBuffer);
