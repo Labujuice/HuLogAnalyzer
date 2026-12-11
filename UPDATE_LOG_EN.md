@@ -4,6 +4,19 @@ This file is used to document and manage update items prior to every Merge Reque
 
 ---
 
+## [Branch: 1211_wiener_step_response_port] Worker Data-Transfer Bug Fix (Wiener Now Uses Raw Series)
+* **Date**: 2026-12-11
+* **Status**: Fix in progress / Pending Merge (Bump version to `0.2.3`)
+* **Changelog Details**:
+  * **🐛 Worker Data-Transfer Bug Fix (ulogWorker `ALIGN_PID_DATA`)**:
+    * **Problem**: The Wiener analysis was fed the pre-aligned series interpolated onto the gyro timestamp grid `tRef` (`ySetFinal` / `yAct`). `analyzeWindowedWienerStepResponse` derives its sample rate as `min(median setpoint rate, median gyro rate)`; the aligned series' median dt is the gyro's dt (~83.33 Hz), so windows spanned a 0–41.7 Hz Nyquist with twice as many bins while the setpoint bandwidth was unchanged, and the excitation screens rejected every window. Verified on a real log (110 s quadrotor from review.px4.io): roll / pitch / yaw all returned 0/212 windows and UNAVAILABLE; feeding the same log's raw series into the ported math function gave roll 14 windows and pitch 21 windows matching the flight-review-rs reference with RMSE ~2e-16, proving the ported math is correct and only the worker's input was wrong.
+    * **Fix**: Wiener now receives the raw series: setpoint and gyro both with original timestamps and values, no interpolation onto a common grid and no lagUs shift, both sliced to the user-selected time range. `analyzeWindowedWienerStepResponse` resamples internally onto a common grid, matching flight-review-rs `analyze_axis`, which also uses the raw series directly. The aligned series (`ySetFinal` / `yAct`) are kept only for RMSE / correlation / lag / chart display and FFT.
+    * **Why lagUs is not shifted**: The first version of this fix shifted lagUs onto the raw setpoint timestamps and still failed (roll 1/214, pitch 0/214 windows passed). Shifting changes the input phase relative to the output, making the response look noncausal and tripping the noncausal-energy ≤ 20% screen. flight-review-rs applies no lag compensation at all; the unshifted raw series gives roll 14 and pitch 21 windows, matching the reference (RMSE ~2e-16). Lag compensation is kept only for RMSE / correlation / chart display, not for Wiener.
+    * **Related fix**: The gyro no longer uses `tRef` / `yAct`, which may have been downsampled to 50,000 points; it now uses the raw `tActRaw` / `yActRaw` slices.
+    * **Math function unchanged**: The sample-rate derivation in `analyzeWindowedWienerStepResponse` (`min` of the two median rates) is untouched — it was designed for raw series, so fixing the worker's input is the correct fix.
+
+---
+
 ## [Branch: 1211_wiener_step_response_port] (Cut from main branch)
 * **Date**: 2026-12-11
 * **Status**: Completed / Pending Merge (Bump version to `0.2.3`)
@@ -15,6 +28,7 @@ This file is used to document and manage update items prior to every Merge Reque
     * **Legacy Wiener kept**: The old `estimateImpulseResponse` / `integrateImpulseResponse` remain exported, and the Time Window mode is untouched.
   * **🐛 Lag Compensation Bug Fix (ulogWorker)**:
     * The old `ALIGN_PID_DATA` computed Wiener from the pre-lag-compensation setpoint (`ySetAligned`); it now always uses the lag-compensated setpoint (`ySetFinal`), so phase lag no longer pollutes system identification.
+    * ⚠️ Follow-up fix (see the new section for this branch at the top of this file): that approach was still wrong — feeding the aligned series makes the sample rate read as the gyro's 83.33 Hz, so every window is rejected; Wiener now receives the unshifted raw series. Shifting lagUs onto the raw setpoint timestamps also fails (noncausal-energy screen), so Wiener applies no lag compensation at all.
   * **🖥️ Panel Display (PidResponsePanel & workerBridge & types)**:
     * Wiener mode now plots the mean step response of qualified windows and shows the qualified window count and sample rate above the chart; when no window qualifies, the reason is shown instead of a silent empty chart.
     * The SNR slider is kept and remapped: noise floor factor = `1e-3 × (100 / SNR)`; SNR=100 equals the Rust default, with an explanatory tooltip, so there is no dead control.

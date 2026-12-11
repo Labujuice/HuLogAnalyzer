@@ -387,12 +387,27 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
         const corr = computeCorrelation(yAct, ySetFinal);
 
         // 4. 計算視窗化維納反褶積階躍響應（移植自 flight-review-rs）。
-        //    關鍵修正：舊版用 lag 補償「前」的 ySetAligned 算 Wiener，
-        //    新版一律用 lag 補償後的 ySetFinal，避免相位延遲污染系統識別。
+        //    關鍵修正：Wiener 分析必須吃「原始、未經滯後平移」的 setpoint / gyro
+        //    序列（各自的原始時間戳），絕不能吃預先插值到 gyro 時間軸 tRef 的
+        //    對齊序列，也不能把 lagUs 平移到原始 setpoint 時間戳上。原因有二：
+        //    (a) 對齊序列的中位數 dt 是 gyro 的 dt（約 83.33 Hz），
+        //    analyzeWindowedWienerStepResponse 用 min(setpoint 中位數取樣率,
+        //    gyro 中位數取樣率) 當取樣率，視窗因此橫跨 0–41.7 Hz Nyquist、頻格
+        //    數翻倍，但 setpoint 頻寬不變，激勵篩選全數拒絕（實測：0/212 視窗）。
+        //    (b) 把 lagUs 平移到原始 setpoint 時間戳上一樣會失敗（實測：roll
+        //    1/214、pitch 0/214 視窗通過）：平移改變了輸入相對於輸出的相位，
+        //    響應看起來像非因果，觸發非因果能量 ≤20% 的篩選。flight-review-rs
+        //    的 analyze_axis 完全不做滯後補償，直接用原始序列、內部自行重採樣
+        //    到共同網格；不平移的原始序列實測 roll 14、pitch 21 視窗，與參考
+        //    值一致（RMSE ~2e-16）。滯後補償只保留給 RMSE / 相關性 / 圖表顯示
+        //    與 FFT（ySetFinal / yAct），不進入 Wiener。
+        //    注意 tRef 可能被降採樣到 50,000 點以下，所以 gyro 也必須用原始
+        //    序列，不可用 tRef / yAct。
         const snr = req.snr || 100;
+        const [startIdxSet, endIdxSet] = sliceByTimeRange(tSetRaw, req.timeStartUs, req.timeEndUs);
         const wienerOutcome = analyzeWindowedWienerStepResponse(
-          { timestampsUs: tRef, values: ySetFinal },
-          { timestampsUs: tRef, values: yAct },
+          { timestampsUs: tSetRaw.subarray(startIdxSet, endIdxSet), values: ySetRaw.subarray(startIdxSet, endIdxSet) },
+          { timestampsUs: tActRaw.subarray(startIdxAct, endIdxAct), values: yActRaw.subarray(startIdxAct, endIdxAct) },
           { snr }
         );
         // 注意：TS 對 `!outcome.ok` / 三元運算子不做 discriminated union 縮小，

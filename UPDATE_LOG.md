@@ -4,6 +4,19 @@
 
 ---
 
+## [Branch: 1211_wiener_step_response_port] Worker 資料傳遞 Bug 修正（Wiener 改吃原始序列）
+* **日期**：2026-12-11
+* **更新狀態**：修正中 / 準備合併 (Bump version to `0.2.3`)
+* **更新項目明細**：
+  * **🐛 Worker 資料傳遞 Bug 修正 (ulogWorker `ALIGN_PID_DATA`)**：
+    * **問題**：Wiener 分析吃的是預先插值到 gyro 時間軸 `tRef` 的對齊序列（`ySetFinal` / `yAct`）。`analyzeWindowedWienerStepResponse` 用 `min(setpoint 中位數取樣率, gyro 中位數取樣率)` 當取樣率，對齊後序列的中位數 dt 是 gyro 的 dt（約 83.33 Hz），視窗因此橫跨 0–41.7 Hz Nyquist、頻格數翻倍，但 setpoint 頻寬不變，激勵篩選全數拒絕。真實 log（review.px4.io 四旋翼 110 秒）驗證：roll / pitch / yaw 皆為 0/212 視窗通過、回傳 UNAVAILABLE；同一份 log 的原始序列餵入移植版數學函式時，roll 14 視窗、pitch 21 視窗，與 flight-review-rs 參考值 RMSE 約 2e-16，證明移植數學正確、問題只在 Worker 餵的資料。
+    * **修正**：Wiener 改吃原始序列：setpoint 與 gyro 皆用原始時間戳＋原始值，不經插值對齊、不平移 lagUs，兩者皆切到使用者選取的時間範圍。`analyzeWindowedWienerStepResponse` 內部自行重採樣到共同網格，與 flight-review-rs `analyze_axis` 直接用原始序列的做法一致。對齊序列（`ySetFinal` / `yAct`）只保留給 RMSE / 相關性 / 滯後 / 圖表顯示與 FFT。
+    * **為什麼不平移 lagUs**：第一版修正曾把 lagUs 平移到原始 setpoint 時間戳上，實測仍失敗（roll 1/214、pitch 0/214 視窗通過）。平移改變了輸入相對於輸出的相位，響應看起來像非因果，觸發非因果能量 ≤20% 的篩選。flight-review-rs 完全不做滯後補償；不平移的原始序列實測 roll 14、pitch 21 視窗，與參考值一致（RMSE 約 2e-16）。滯後補償只保留給 RMSE / 相關性 / 圖表顯示，不進入 Wiener。
+    * **附帶修正**：gyro 也不再用可能被降採樣到 50,000 點的 `tRef` / `yAct`，改用原始 `tActRaw` / `yActRaw` 切片。
+    * **數學函式未更動**：`analyzeWindowedWienerStepResponse` 的取樣率推導（`min` 兩者中位數取樣率）維持不變，因為它本來就是為原始序列設計的；修 Worker 的餵料方式才是對症的修正。
+
+---
+
 ## [Branch: 1211_wiener_step_response_port] (基於 `main` 分支切出)
 * **日期**：2026-12-11
 * **更新狀態**：已完成開發 / 準備合併 (Bump version to `0.2.3`)
@@ -15,6 +28,7 @@
     * **舊版 Wiener 保留**：舊的 `estimateImpulseResponse` / `integrateImpulseResponse` 仍保留匯出，時域窗口法（Time Window）完全不受影響。
   * **🐛 Lag 補償 Bug 修正 (ulogWorker)**：
     * 舊版在 `ALIGN_PID_DATA` 中用 lag 補償「前」的 setpoint（`ySetAligned`）算 Wiener，新版一律改用 lag 補償後的 `ySetFinal`，避免相位延遲污染系統識別。
+    * ⚠️ 後續修正（見本檔頂部同分支新節）：上述做法仍有問題——Wiener 吃對齊序列會讓取樣率被誤判為 gyro 的 83.33 Hz，導致全數窗口被拒；現已改為餵未經平移的原始序列。把 lagUs 平移到原始 setpoint 時間戳上也一樣失敗（非因果能量篩選），故 Wiener 完全不做滯後補償。
   * **🖥️ 面板顯示 (PidResponsePanel & workerBridge & types)**：
     * Wiener 模式改畫合格窗口的平均階躍響應，並在圖表上方顯示合格窗口數與取樣率；不合格時不再靜默顯示空圖，而是直接顯示原因（例如激勵不足或取樣率不足）。
     * SNR 滑桿保留並重新對應：noise floor 係數 = `1e-3 × (100 / SNR)`，SNR=100 時等於 Rust 預設值，滑桿上有文字說明，不留無作用的控制項。
