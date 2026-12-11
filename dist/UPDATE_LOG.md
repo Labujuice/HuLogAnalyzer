@@ -4,6 +4,26 @@
 
 ---
 
+## [Branch: 1211_fix_worker_step_response_main] (基於 `main` 分支切出)
+* **日期**：2026-12-11
+* **更新狀態**：已完成開發 / 準備合併 (Bump version to `0.2.3`)
+* **版本**：`0.2.3`（`main` 目前為 `0.2.2` 的下一版；`package.json` 本分支不更動，沿用 PR #10 的做法）
+* **⚠️ 版本號衝突提醒**：仍未合併的 PR #10 在其日誌中同樣標示 `0.2.3`。若 PR #10 先合併，本分支需 rebase 並將版本改為 `0.2.4`。
+* **更新項目明細**：
+  * **🐛 Worker 資料傳遞 / 圖表輸出修正 (ulogWorker `ALIGN_PID_DATA`、types、workerBridge、PidResponsePanel)**：
+    * **問題**：Wiener 階躍響應吃的是預先插值到 gyro 時間軸 `tRef` 的對齊序列（`ySetAligned` / `yAct`）。setpoint 原生只有 50 Hz，插值到約 100 Hz 的 gyro 網格上是人造序列；且 Wiener 序列自身的取樣間隔沒有跟著資料走，面板切 0–0.8 秒圖時只能用 `tRef` 推導的 `avgDtSec`，兩者脫鉤就有錯圖風險。
+    * **修正**：Wiener 改在 setpoint 原始網格上建對：輸入用原始 setpoint 切片（不經插值、不平移 `lagUs`），只把 actual 序列插值到這個 setpoint 原始網格上，再呼叫 `estimateImpulseResponse`。Wiener 序列自身的取樣間隔以新欄位 `wienerDtSec` 回傳（`PID_DATA_ALIGNED` → `workerBridge.alignPIDData` → 面板），Wiener 模式切圖改用 `result.wienerDtSec`，缺失時才退回 `tRef` 推導的 `avgDtSec`。`mathUtils.ts` 未更動。
+    * **為什麼刻意不做 lag 補償**：原定計畫是把 `lagUs` 平移到 setpoint 時間戳上（即 lag 補償後的 `ySetFinal`），但真實 log 驗證證明這會毀掉整段式 Wiener：微分 + Hann 窗 + 循環 FFT + 直接累加對輸入平移極度敏感，補償後脈衝響應峰值落在 t≈0 而繞回循環緩衝區尾端（實測峰值在 8190/8192 點），直接累加只剩約一半階躍——roll 收斂 0.54、與 flight-review-rs 參考值 RMSE 0.42，pitch 0.62 / RMSE 0.30；輸入平移掃描（-14～+14 樣本）也證實只有不平移時最準（roll RMSE 0.048、pitch 0.037）。flight-review-rs 的 `analyze_axis` 同樣完全不做滯後補償；滯後補償只保留給 RMSE / 相關性 / 圖表顯示與 FFT（`ySetFinal` / `yAct`），不進入 Wiener——與 PR #10 修正學到的教訓一致。
+    * **直接累加是正確的**：`integrateImpulseResponse` 仍為直接累加；對照實驗顯示乘上 `dt` 的版本只剩約 0.01，完全錯誤。
+  * **🧪 真實 log 驗證（review.px4.io 下載，未提交進 repo；實際走 Worker 路徑 `ALIGN_PID_DATA`）**：四旋翼 110 秒 log `05331af8`，全時段、SNR=100。Roll：`wienerDtSec` 0.0200 s、4096 點，0–0.5 秒收斂 1.072 / 峰值 1.083，與 flight-review-rs 參考值（收斂 1.024 / 峰值 1.032）RMSE 0.042（舊版 main 為 0.049）。Pitch：收斂 1.009 / 峰值 1.049，參考值 0.943 / 0.962，RMSE 0.072（舊版 0.037；收斂誤差與舊版相當，約 0.06）。`npm run build` 通過；main 分支無 test script。
+  * **📊 與其他版本的差異（同一份 log `05331af8`、SNR=100、0–0.5 秒共同網格，相對於 flight-review-rs 參考值）**：
+    * **vs 原始 main**：roll RMSE 0.0416（舊版 0.0482），收斂 1.072（參考 1.024）；pitch RMSE 0.0715（舊版 0.0378，略差；收斂誤差與舊版相當，約 0.06 但符號相反），收斂 1.009（參考 0.943）；yaw 仍憑空畫出一條曲線（收斂 0.809），與舊版相同。
+    * **vs PR #10**：PR #10 是視窗化 Wiener 移植（1.0 秒視窗、篩選、平均、直方圖），與參考值 RMSE 約 1e-15，且正確拒絕 yaw；本分支未更動整段式 Wiener 數學，只修正 Worker 資料傳遞（setpoint 原生網格 + `wienerDtSec`），因此接近但不等於參考值，且無激勵篩選。
+    * **範圍**：本分支只修 Worker 資料傳遞與圖表輸出；不做視窗化移植、不做激勵篩選、不碰 `mathUtils.ts`。依 README §4，UI 硬編碼版號（LandingPage / TopBar）於合併 / 發佈時才更新，本分支不更動。
+  * **⚠️ 已知限制**：
+    * 整段式 Wiener 沒有激勵篩選，yaw 仍會憑空畫出一條曲線（收斂約 0.809，與舊版 0.811 相同），而 flight-review-rs 因激勵不足正確拒絕 yaw；要修需採用 PR #10 的視窗化篩選做法，本分支範圍外。
+    * 整段式 Wiener 的脈衝響應核很窄（約 5 個樣本），對輸入時間偏移敏感；未來若要接 lag 補償，需改用視窗化做法或先把核移離 t=0 再累加，不可直接平移輸入。
+
 ## [Branch: 0828_custom_calc_euler_angles] (基於 `main` 分支切出)
 * **日期**：2026-08-28
 * **更新狀態**：已完成開發 / 準備合併 (Bump version to `0.2.3`)
