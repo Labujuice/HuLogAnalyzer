@@ -522,12 +522,16 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
       let stepResponses = [];
       if (analysisMode === 'wiener' && result.wienerStep) {
         const avgDtSec = (timestamps[timestamps.length - 1] - timestamps[0]) / (timestamps.length - 1) / 1e6;
+        // Wiener 序列建在 setpoint 原始網格上，取樣間隔是 wienerDtSec（由 Worker
+        // 隨資料回傳），不是 tRef（gyro 網格）的 avgDtSec；舊版混用兩者，切圖
+        // 的時間軸會錯。wienerDtSec 缺失時才退回 avgDtSec。
+        const wienerDtSec = result.wienerDtSec && result.wienerDtSec > 0 ? result.wienerDtSec : avgDtSec;
         const windowSec = activeLoop === 'position' || activeLoop === 'velocity' ? 1.5 : 0.8;
-        const limitSamples = Math.min(result.wienerStep.length, Math.ceil(windowSec / avgDtSec));
+        const limitSamples = Math.min(result.wienerStep.length, Math.ceil(windowSec / wienerDtSec));
         const tWiener = [];
         const yWiener = [];
         for (let i = 0; i < limitSamples; i++) {
-          tWiener.push(i * avgDtSec);
+          tWiener.push(i * wienerDtSec);
           yWiener.push(result.wienerStep[i]);
         }
         stepResponses = [{ t: tWiener, y: yWiener }];

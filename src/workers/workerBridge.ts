@@ -109,6 +109,7 @@ export class ULogWorkerBridge {
               corr: resp.corr,
               lagUs: resp.lagUs,
               wienerStep: resp.wienerStep,
+              wienerDtSec: resp.wienerDtSec,
               fftFrequencies: resp.fftFrequencies,
               fftSetpointAmplitudes: resp.fftSetpointAmplitudes,
               fftActualAmplitudes: resp.fftActualAmplitudes
@@ -222,6 +223,7 @@ export class ULogWorkerBridge {
     corr: number;
     lagUs: number;
     wienerStep?: Float32Array;
+    wienerDtSec?: number;
     fftFrequencies?: Float64Array;
     fftSetpointAmplitudes?: Float32Array;
     fftActualAmplitudes?: Float32Array;
