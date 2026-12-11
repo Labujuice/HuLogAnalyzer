@@ -362,7 +362,7 @@ export interface WienerToleranceOptions {
    * 0（或負值 / Infinity）= 整段模式：整個選取時段當單一窗口（見下方說明）。
    */
   windowDurationS?: number;
-  /** 取樣率下限（Hz），預設 50，UI 可下調至 30。兩序列中位數取樣率皆須達此值。 */
+  /** 取樣率下限（Hz），預設 50，UI 可下調至 5（姿態/位置等低取樣率迴路通用性）。兩序列中位數取樣率皆須達此值；低取樣率時建議同時加大窗口，否則單窗樣本太少、響應解析度粗。 */
   minSampleRateHz?: number;
 }
 
@@ -708,7 +708,7 @@ export function analyzeWindowedWienerStepResponse(
   const screening = screeningFromTolerance(options?.excitationTolerance);
   const minSampleRateHz = (() => {
     const raw = options?.minSampleRateHz ?? WIENER_MIN_SAMPLE_RATE_HZ;
-    return Number.isFinite(raw) ? Math.min(200, Math.max(1, raw)) : WIENER_MIN_SAMPLE_RATE_HZ;
+    return Number.isFinite(raw) ? Math.min(200, Math.max(5, raw)) : WIENER_MIN_SAMPLE_RATE_HZ;
   })();
   // windowDurationS 省略 = 1.0 秒（預設）；0 / 負值 / Infinity = 整段模式。
   const wholeSegment =

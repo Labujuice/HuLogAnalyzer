@@ -910,13 +910,13 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
                 <div className={styles.snrSliderContainer}>
                   <span
                     className={styles.sliderLabel}
-                    title="取樣率下限（預設 50 Hz = flight-review-rs）；log 取樣率略低於 50 Hz 時可下調至 30 Hz，下限越低時間解析度越粗"
+                    title="取樣率下限（預設 50 Hz = flight-review-rs）；可下調至 5 Hz 供姿態/位置等低取樣率迴路通用分析，下限越低時間解析度越粗，建議同時加大 Win 窗口"
                   >
                     Min: {minSampleRateHz}Hz
                   </span>
                   <input
                     type="range"
-                    min="30"
+                    min="5"
                     max="50"
                     step="1"
                     value={minSampleRateHz}

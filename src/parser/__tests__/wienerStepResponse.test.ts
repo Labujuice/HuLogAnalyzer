@@ -177,6 +177,35 @@ function testToleranceSliders(): void {
   assert(relaxed40.response.windowCount >= 3, `40 Hz 放寬後窗口數=${relaxed40.response.windowCount}`);
   console.log(`PASS tolerance minSampleRate 40Hz windows=${relaxed40.response.windowCount}`);
 
+  // 低取樣率通用性（姿態/位置迴路）：10 Hz 與 5 Hz 寬頻 identity，
+  // 預設 50 Hz 下限被拒，Min 下調至 5 Hz 並加大窗口後通過；
+  // 5 Hz + 預設 1s 窗口（僅 5 樣本）不得 crash / NaN，給曲線也必須全為有限值。
+  for (const [rate, winS] of [[10, 8], [5, 16]] as const) {
+    const sigLow = broadband(rate * 120); // 120 s
+    const strictLow = analyzeWindowedWienerStepResponse(makeInput(sigLow, rate), makeInput(sigLow, rate));
+    if (strictLow.ok === true) throw new Error(`${rate} Hz 預設應被 50 Hz 下限拒絕`);
+    const relaxedLow = analyzeWindowedWienerStepResponse(
+      makeInput(sigLow, rate), makeInput(sigLow, rate),
+      { minSampleRateHz: 5, windowDurationS: winS }
+    );
+    if (relaxedLow.ok === false) throw new Error(`${rate} Hz Min=5 Win=${winS}s 後應通過：${relaxedLow.reason}`);
+    assert(relaxedLow.response.windowCount >= 3, `${rate} Hz 窗口數=${relaxedLow.response.windowCount}`);
+    assert(relaxedLow.response.meanResponse.every(Number.isFinite), `${rate} Hz 響應須全為有限值`);
+    assertClose(
+      relaxedLow.response.meanResponse[relaxedLow.response.meanResponse.length - 1],
+      1.0, 0.15, `${rate} Hz identity 尾段`
+    );
+    console.log(`PASS tolerance minSampleRate ${rate}Hz Win=${winS}s windows=${relaxedLow.response.windowCount} respPts=${relaxedLow.response.meanResponse.length}`);
+  }
+  const sig5 = broadband(600);
+  const tinyWindow = analyzeWindowedWienerStepResponse(
+    makeInput(sig5, 5), makeInput(sig5, 5), { minSampleRateHz: 5 }
+  );
+  if (tinyWindow.ok === true) {
+    assert(tinyWindow.response.meanResponse.every(Number.isFinite), '5 Hz 1s 窗口響應須全為有限值');
+  }
+  console.log(`PASS tolerance 5Hz 1s-window guard ok=${tinyWindow.ok}`);
+
   // 激勵容忍：五頻正弦（有限頻寬）預設被拒，Exc=100 放寬後通過；
   // 單頻正弦即使 Exc=100 仍被拒（映射下限刻意不歸零，見 mathUtils）
   const sine = Array.from({ length: 1200 }, (_, i) =>
