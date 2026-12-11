@@ -4,6 +4,43 @@ This file is used to document and manage update items prior to every Merge Reque
 
 ---
 
+## [Branch: 1211_wiener_step_response_v2] Replacement for PR #10 (Windowed Wiener Step Response + Comprehensive Version Update)
+* **Date**: 2026-12-11
+* **Status**: Pending Merge (Bump version to `0.2.4`)
+* **Changelog Details**:
+  * **🔀 Supersedes PR #10**: This branch supersedes PR #10 (branch `1211_wiener_step_response_port`). PR #10's remote head is a snapshot commit (pushed without git history), so GitHub reports it as mergeable: dirty; this branch was cut fresh from `main` @ `f7c42d5` with the same content as rebased PR #10, and PR #10 will be closed, not merged. The old branch is not deleted.
+  * **🔀 Rebase / conflict resolutions (6 files, base `main` @ `f7c42d5`, which includes merged PR #11)**:
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`: PR #11's `0.2.3` history kept as-is; this branch's new section added on top, version `0.2.4`.
+    * `src/components/PidResponsePanel.tsx`: PR #11's whole-segment Wiener (`wienerStep` + `wienerDtSec`) replaced by this branch's windowed Wiener; the panel's Wiener mode plots only `wienerStepResponse` (mean step response of qualified windows).
+    * `src/types/ulog.ts`: `wienerDtSec` removed (no remaining uses after the rebase; no dead plumbing left).
+    * `src/workers/ulogWorker.ts`: Wiener now consumes the raw, unshifted setpoint / gyro series (each on its original timestamps); `analyzeWindowedWienerStepResponse` resamples internally. Lag compensation is kept only for RMSE / correlation / chart display and FFT, never for Wiener.
+    * `src/workers/workerBridge.ts`: `wienerDtSec` plumbing removed; `wienerStepResponse` passed through instead.
+  * **🔢 Comprehensive version update to `0.2.4`** (replaces the old convention of leaving `package.json` untouched; all version locations aligned in one pass):
+    * `package.json`: `0.2.2` → `0.2.4`.
+    * `package-lock.json`: both root entries (top-level and `packages[""]`) `0.2.1` (stale: never updated when `package.json` went to `0.2.2`) → `0.2.4`; no dependency was upgraded, `npm install` not run.
+    * `src/components/LandingPage.tsx` / `src/components/TopBar.tsx`: hardcoded UI strings `v1.3.1_20260711` → `v1.3.4_20261211` (per README §4, both must be updated together at merge / release time).
+    * ⚠️ **The UI-string mapping is inferred — please confirm, Kenny**: the established pattern in the logs is `0.2.0` ↔ `v1.3.0_20260708` and `0.2.1` ↔ `v1.3.1_20260711` (`v1.3.<n>_<date>`); the `0.2.2` and `0.2.3` steps never updated the UI strings (exactly the gap fixed here), so the pattern gives `0.2.4` → `v1.3.4_20261211`. Correct the UI version string if a different one is wanted.
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`: this section is the new version record; PR #11's `0.2.3` history is kept as-is.
+    * `dist/`: build output only, not hand-edited; regenerated with `npm run build` (including updated log copies and new hashed bundle filenames).
+  * **📦 Compiled and deployed `dist/` (2026-12-11)**: Per Kenny's request, compiled with `npm run build` and deployed (committed) `dist/` into this PR branch `1211_wiener_step_response_v2`, version `0.2.4` / UI `v1.3.4_20261211`; `dist/` is now included in this PR, not just rebuilt on merge. `dist/index.html` uses relative paths (`./assets/...`) and can be opened offline by double-clicking.
+  * **🧪 Verification (real log `05331af8`, review.px4.io, 110 s quadrotor, full range, SNR=100, actual worker path `ALIGN_PID_DATA`)**: `npm run test:wiener` 14/14 passed; `npm run build` passed. Roll: 14 qualified windows, 50 Hz, settling 1.024 / peak 1.032, RMSE 7.8e-16 vs the flight-review-rs reference. Pitch: 21 windows, settling 0.943 / peak 0.962, RMSE 1.2e-15. Yaw: 0/214 windows, correctly unavailable (insufficient excitation), matching the reference (which also has no yaw curve).
+
+---
+
+## [Branch: 1211_wiener_step_response_port] Worker Data-Transfer Bug Fix (Wiener Now Uses Raw Series)
+* **Date**: 2026-12-11
+* **Status**: Fix in progress / Pending Merge (Bump version to `0.2.4`)
+* **Changelog Details**:
+  * **🐛 Worker Data-Transfer Bug Fix (ulogWorker `ALIGN_PID_DATA`)**:
+    * **Problem**: The Wiener analysis was fed the pre-aligned series interpolated onto the gyro timestamp grid `tRef` (`ySetFinal` / `yAct`). `analyzeWindowedWienerStepResponse` derives its sample rate as `min(median setpoint rate, median gyro rate)`; the aligned series' median dt is the gyro's dt (~83.33 Hz), so windows spanned a 0–41.7 Hz Nyquist with twice as many bins while the setpoint bandwidth was unchanged, and the excitation screens rejected every window. Verified on a real log (110 s quadrotor from review.px4.io): roll / pitch / yaw all returned 0/212 windows and UNAVAILABLE; feeding the same log's raw series into the ported math function gave roll 14 windows and pitch 21 windows matching the flight-review-rs reference with RMSE ~2e-16, proving the ported math is correct and only the worker's input was wrong.
+    * **Fix**: Wiener now receives the raw series: setpoint and gyro both with original timestamps and values, no interpolation onto a common grid and no lagUs shift, both sliced to the user-selected time range. `analyzeWindowedWienerStepResponse` resamples internally onto a common grid, matching flight-review-rs `analyze_axis`, which also uses the raw series directly. The aligned series (`ySetFinal` / `yAct`) are kept only for RMSE / correlation / lag / chart display and FFT.
+    * **Why lagUs is not shifted**: The first version of this fix shifted lagUs onto the raw setpoint timestamps and still failed (roll 1/214, pitch 0/214 windows passed). Shifting changes the input phase relative to the output, making the response look noncausal and tripping the noncausal-energy ≤ 20% screen. flight-review-rs applies no lag compensation at all; the unshifted raw series gives roll 14 and pitch 21 windows, matching the reference (RMSE ~2e-16). Lag compensation is kept only for RMSE / correlation / chart display, not for Wiener.
+    * **Related fix**: The gyro no longer uses `tRef` / `yAct`, which may have been downsampled to 50,000 points; it now uses the raw `tActRaw` / `yActRaw` slices.
+    * **Math function unchanged**: The sample-rate derivation in `analyzeWindowedWienerStepResponse` (`min` of the two median rates) is untouched — it was designed for raw series, so fixing the worker's input is the correct fix.
+  * **🔀 Rebase note (2026-12-11)**: This branch was rebased onto `main` @ `f7c42d5` (which includes merged PR #11). PR #11's whole-segment Wiener (`wienerStep` + `wienerDtSec`) is superseded by this branch's windowed Wiener: the panel's Wiener mode plots only `wienerStepResponse` (mean step response of qualified windows) and the worker feeds only the unshifted raw series; `wienerDtSec` has no remaining uses after the rebase and was removed from types / workerBridge (no dead plumbing left). Version is now `0.2.4` because PR #11 already took `0.2.3`; `package.json` is untouched (repo convention).
+
+---
+
 ## [Branch: 1211_fix_worker_step_response_main] (Cut from main branch)
 * **Date**: 2026-12-11
 * **Status**: Completed / Pending Merge (Bump version to `0.2.3`)
@@ -23,6 +60,29 @@ This file is used to document and manage update items prior to every Merge Reque
   * **⚠️ Known Limitations**:
     * Whole-segment Wiener has no excitation screening, so yaw still fabricates a curve (settling ~0.809, same as old main's 0.811) while flight-review-rs correctly rejects yaw for insufficient excitation; fixing that needs the windowed screening approach of PR #10, out of scope for this branch.
     * The whole-segment Wiener impulse-response kernel is narrow (~5 samples) and sensitive to input time shifts; any future lag-compensation hookup must use the windowed approach or re-center the kernel away from t=0 before accumulating — never shift the input directly.
+---
+
+## [Branch: 1211_wiener_step_response_port] (Cut from main branch)
+* **Date**: 2026-12-11
+* **Status**: Completed / Pending Merge (Bump version to `0.2.4`)
+* **Changelog Details**:
+  * **🎯 Windowed Wiener Step Response Ported from flight-review-rs (mathUtils & fft)**:
+    * **Algorithm parity**: Ported PX4 `flight-review-rs` (`pid_step_response.rs` / `dsp.rs`) to TypeScript (`analyzeWindowedWienerStepResponse`). 1.0 s windows stepped every 0.5 s, mean removal, Hann window (denominator n, matching Rust), FFT, Wiener deconvolution `H(f) = Y·conj(X) / (|X|^2 + noise_floor)` with noise floor at 0.1% of max power, then IFFT to impulse response and cumulative integration to a 0.5 s step response.
+    * **Window screening & averaging**: Only windows passing screening are kept (sample rate >= 50 Hz, at least 3 qualified windows, DC excited, at least 25% of bins excited, every quarter-band excited, noncausal energy <= 20%, settling tail); qualified windows are averaged, and a 100x100 histogram is produced (time 0-0.5 s, amplitude -0.5 to 2.0).
+    * **General FFT**: Rust uses rustfft for arbitrary window lengths, while the existing `complexFFT` only supports powers of two, so `fft.ts` now has Float64 `fftComplex` / `ifftComplex` (Radix-2 fast path for powers of two, direct DFT otherwise).
+    * **Legacy Wiener kept**: The old `estimateImpulseResponse` / `integrateImpulseResponse` remain exported, and the Time Window mode is untouched.
+  * **🐛 Lag Compensation Bug Fix (ulogWorker)**:
+    * The old `ALIGN_PID_DATA` computed Wiener from the pre-lag-compensation setpoint (`ySetAligned`); it now always uses the lag-compensated setpoint (`ySetFinal`), so phase lag no longer pollutes system identification.
+    * ⚠️ Follow-up fix (see the new section for this branch at the top of this file): that approach was still wrong — feeding the aligned series makes the sample rate read as the gyro's 83.33 Hz, so every window is rejected; Wiener now receives the unshifted raw series. Shifting lagUs onto the raw setpoint timestamps also fails (noncausal-energy screen), so Wiener applies no lag compensation at all.
+  * **🖥️ Panel Display (PidResponsePanel & workerBridge & types)**:
+    * Wiener mode now plots the mean step response of qualified windows and shows the qualified window count and sample rate above the chart; when no window qualifies, the reason is shown instead of a silent empty chart.
+    * The SNR slider is kept and remapped: noise floor factor = `1e-3 × (100 / SNR)`; SNR=100 equals the Rust default, with an explanatory tooltip, so there is no dead control.
+  * **🧪 Synthetic Tests (src/parser/__tests__/wienerStepResponse.test.ts, `npm run test:wiener`)**:
+    * Mirrors the Rust tests: broadband identity at gains 0.5 / 1.0 / 2.0 within 8% (15 windows each); first-order 50 ms system at 50 / 100 / 250 Hz with RMSE 0.0560 / 0.0152 / 0.0513 (threshold < 0.08); constant and narrowband sine signals correctly rejected; 10 Hz sampling, 0.4 s overlap, and empty data rejected with explicit reasons.
+    * Real logs (downloaded from review.px4.io, not committed): on a 110 s quadrotor log, roll (14 windows) and pitch (21 windows) succeed, with step responses settling at ~1.02 / 0.95; yaw is correctly rejected for insufficient excitation. Fixed-wing cruise logs are rejected for insufficient excitation or a median sample rate of 49.98 Hz (below the 50 Hz threshold), which is the Rust algorithm's own conservative screening.
+  * **⚠️ Known Limitations**:
+    * The direct DFT is O(N^2); windows are typically a few hundred points, which is acceptable, but windows over a thousand points should switch to a mixed-radix FFT or pre-downsampling.
+    * A nominally 50 Hz log can measure a 49.98 Hz median sample rate and be rejected by the 50 Hz threshold (same behavior as Rust); relaxing the threshold needs a separate decision.
 
 ## [Branch: 0828_custom_calc_euler_angles] (Cut from main branch)
 * **Date**: 2026-08-28

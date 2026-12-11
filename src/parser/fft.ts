@@ -201,6 +201,137 @@ export function computeFFTAmplitude(
 }
 
 /**
+ * 通用複數 FFT / IFFT（Float64，任意長度）—— flight-review-rs 移植用
+ *
+ * Rust 端用 rustfft，可處理任意視窗長度（例如 100 Hz 取樣下 1 秒視窗 = 100 點），
+ * 而本檔原有的 complexFFT / complexIFFT 只支援 2 的冪次方。
+ * 這裡提供通用版本：長度是 2 的冪次方時走 Radix-2 快速路徑，否則走直接 DFT，
+ * 結果與 Rust 的 FFT 在數值上等價（正向無縮放，逆向除以 N）。
+ * 直接 DFT 是 O(N^2)，視窗通常只有數百點，在 Web Worker 內一次分析可接受；
+ * 若未來視窗大到上千點，應改用混合基數 FFT 或先降採樣。
+ */
+export interface ComplexSpectrum {
+  real: Float64Array;
+  imag: Float64Array;
+}
+
+function bitReversePermutation64(real: Float64Array, imag: Float64Array): void {
+  const n = real.length;
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    if (i < j) {
+      const tempReal = real[i];
+      real[i] = real[j];
+      real[j] = tempReal;
+      const tempImag = imag[i];
+      imag[i] = imag[j];
+      imag[j] = tempImag;
+    }
+    let bit = n >> 1;
+    while (j & bit) {
+      j ^= bit;
+      bit >>= 1;
+    }
+    j ^= bit;
+  }
+}
+
+function radix2Fft64(real: Float64Array, imag: Float64Array, inverse: boolean): void {
+  const n = real.length;
+  bitReversePermutation64(real, imag);
+  for (let size = 2; size <= n; size *= 2) {
+    const half = size >> 1;
+    const angle = (2 * Math.PI) / size * (inverse ? 1 : -1);
+    const tabReal = Math.cos(angle);
+    const tabImag = Math.sin(angle);
+    for (let i = 0; i < n; i += size) {
+      let wr = 1.0;
+      let wi = 0.0;
+      for (let j = 0; j < half; j++) {
+        const a = i + j;
+        const b = i + j + half;
+        const tr = wr * real[b] - wi * imag[b];
+        const ti = wr * imag[b] + wi * real[b];
+        real[b] = real[a] - tr;
+        imag[b] = imag[a] - ti;
+        real[a] = real[a] + tr;
+        imag[a] = imag[a] + ti;
+        const nextWr = wr * tabReal - wi * tabImag;
+        const nextWi = wr * tabImag + wi * tabReal;
+        wr = nextWr;
+        wi = nextWi;
+      }
+    }
+  }
+  if (inverse) {
+    for (let i = 0; i < n; i++) {
+      real[i] /= n;
+      imag[i] /= n;
+    }
+  }
+}
+
+/**
+ * 直接 DFT（無縮放）。正向用 exp(-2πi kn/N)，逆向用 exp(+2πi kn/N)。
+ * 僅作為任意長度的 fallback；2 的冪次方長度請用 fftComplex / ifftComplex。
+ */
+export function dftComplex(
+  realIn: Float64Array,
+  imagIn: Float64Array,
+  inverse: boolean
+): ComplexSpectrum {
+  const n = realIn.length;
+  const real = new Float64Array(n);
+  const imag = new Float64Array(n);
+  const sign = inverse ? 1 : -1;
+  for (let k = 0; k < n; k++) {
+    let re = 0;
+    let im = 0;
+    for (let t = 0; t < n; t++) {
+      const angle = sign * 2 * Math.PI * k * t / n;
+      const c = Math.cos(angle);
+      const s = Math.sin(angle);
+      re += realIn[t] * c - imagIn[t] * s;
+      im += realIn[t] * s + imagIn[t] * c;
+    }
+    real[k] = re;
+    imag[k] = im;
+  }
+  return { real, imag };
+}
+
+/** 通用正向 FFT（Float64）：2 的冪次方走 Radix-2，否則走直接 DFT。 */
+export function fftComplex(realIn: Float64Array, imagIn: Float64Array): ComplexSpectrum {
+  const n = realIn.length;
+  if (n === 0) return { real: new Float64Array(0), imag: new Float64Array(0) };
+  if (isPowerOfTwo(n)) {
+    const real = new Float64Array(realIn);
+    const imag = new Float64Array(imagIn);
+    radix2Fft64(real, imag, false);
+    return { real, imag };
+  }
+  return dftComplex(realIn, imagIn, false);
+}
+
+/** 通用逆向 FFT（Float64，含 1/N 縮放）：2 的冪次方走 Radix-2，否則走直接 DFT。 */
+export function ifftComplex(realIn: Float64Array, imagIn: Float64Array): ComplexSpectrum {
+  const n = realIn.length;
+  if (n === 0) return { real: new Float64Array(0), imag: new Float64Array(0) };
+  if (isPowerOfTwo(n)) {
+    const real = new Float64Array(realIn);
+    const imag = new Float64Array(imagIn);
+    radix2Fft64(real, imag, true);
+    return { real, imag };
+  }
+  const { real, imag } = dftComplex(realIn, imagIn, true);
+  for (let i = 0; i < n; i++) {
+    real[i] /= n;
+    imag[i] /= n;
+  }
+  return { real, imag };
+}
+
+/**
  * 原地 (In-place) 複數快速傅立葉逆變換 (Cooley-Tukey Radix-2 IFFT)
  * @param real 實部陣列 (長度必須為 2 的冪次方)
  * @param imag 虛部陣列 (長度與實部相同)
