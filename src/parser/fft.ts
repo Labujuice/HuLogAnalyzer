@@ -205,10 +205,10 @@ export function computeFFTAmplitude(
  *
  * Rust 端用 rustfft，可處理任意視窗長度（例如 100 Hz 取樣下 1 秒視窗 = 100 點），
  * 而本檔原有的 complexFFT / complexIFFT 只支援 2 的冪次方。
- * 這裡提供通用版本：長度是 2 的冪次方時走 Radix-2 快速路徑，否則走直接 DFT，
- * 結果與 Rust 的 FFT 在數值上等價（正向無縮放，逆向除以 N）。
- * 直接 DFT 是 O(N^2)，視窗通常只有數百點，在 Web Worker 內一次分析可接受；
- * 若未來視窗大到上千點，應改用混合基數 FFT 或先降採樣。
+ * 這裡提供通用版本：2 的冪次方走 Radix-2；小長度走直接 DFT（與移植驗證時
+ * 逐位元相同）；大長度（>1024，非 2 的冪次方）走 Bluestein chirp-Z，
+ * 把任意長度 DFT 化為 2 的冪次方卷積，數值等價於直接 DFT 但 O(M log M)，
+ * 避免窗口滑桿調大 / 整段模式時 O(N^2) 卡住 Worker。
  */
 export interface ComplexSpectrum {
   real: Float64Array;
@@ -300,7 +300,53 @@ export function dftComplex(
   return { real, imag };
 }
 
-/** 通用正向 FFT（Float64）：2 的冪次方走 Radix-2，否則走直接 DFT。 */
+
+/** Bluestein chirp-Z：任意長度正向 DFT，化為 2 的冪次方卷積。數值等價於 dftComplex。 */
+function bluesteinFft(realIn: Float64Array, imagIn: Float64Array): ComplexSpectrum {
+  const n = realIn.length;
+  let m = 1;
+  while (m < 2 * n - 1) m *= 2;
+  const aReal = new Float64Array(m);
+  const aImag = new Float64Array(m);
+  const bReal = new Float64Array(m);
+  const bImag = new Float64Array(m);
+  // chirp: exp(-pi*i*k^2/n)；k^2 以 2n 取模避免大角度精度損失
+  for (let k = 0; k < n; k++) {
+    const angle = (-Math.PI * ((k * k) % (2 * n))) / n;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    aReal[k] = realIn[k] * c - imagIn[k] * s;
+    aImag[k] = realIn[k] * s + imagIn[k] * c;
+    // b[k] = exp(+pi*i*k^2/n)，且 b[-k] = b[k]（卷積核對稱）
+    bReal[k] = c;
+    bImag[k] = -s;
+    if (k > 0) {
+      bReal[m - k] = c;
+      bImag[m - k] = -s;
+    }
+  }
+  const fa = fftComplex(aReal, aImag);
+  const fb = fftComplex(bReal, bImag);
+  const convReal = new Float64Array(m);
+  const convImag = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    convReal[i] = fa.real[i] * fb.real[i] - fa.imag[i] * fb.imag[i];
+    convImag[i] = fa.real[i] * fb.imag[i] + fa.imag[i] * fb.real[i];
+  }
+  const conv = ifftComplex(convReal, convImag);
+  const real = new Float64Array(n);
+  const imag = new Float64Array(n);
+  for (let k = 0; k < n; k++) {
+    const angle = (-Math.PI * ((k * k) % (2 * n))) / n;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    real[k] = conv.real[k] * c - conv.imag[k] * s;
+    imag[k] = conv.real[k] * s + conv.imag[k] * c;
+  }
+  return { real, imag };
+}
+
+/** 通用正向 FFT（Float64）：2 的冪次方 Radix-2、大長度 Bluestein、小長度直接 DFT。 */
 export function fftComplex(realIn: Float64Array, imagIn: Float64Array): ComplexSpectrum {
   const n = realIn.length;
   if (n === 0) return { real: new Float64Array(0), imag: new Float64Array(0) };
@@ -310,6 +356,7 @@ export function fftComplex(realIn: Float64Array, imagIn: Float64Array): ComplexS
     radix2Fft64(real, imag, false);
     return { real, imag };
   }
+  if (n > 1024) return bluesteinFft(realIn, imagIn);
   return dftComplex(realIn, imagIn, false);
 }
 
@@ -322,6 +369,17 @@ export function ifftComplex(realIn: Float64Array, imagIn: Float64Array): Complex
     const imag = new Float64Array(imagIn);
     radix2Fft64(real, imag, true);
     return { real, imag };
+  }
+  if (n > 1024) {
+    // ifft(x) = conj(fft(conj(x))) / n
+    const conjImag = new Float64Array(n);
+    for (let i = 0; i < n; i++) conjImag[i] = -imagIn[i];
+    const fwd = bluesteinFft(realIn, conjImag);
+    for (let i = 0; i < n; i++) {
+      fwd.real[i] /= n;
+      fwd.imag[i] = -fwd.imag[i] / n;
+    }
+    return fwd;
   }
   const { real, imag } = dftComplex(realIn, imagIn, true);
   for (let i = 0; i < n; i++) {

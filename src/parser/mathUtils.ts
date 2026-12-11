@@ -340,6 +340,56 @@ const WIENER_HIST_AMP_BINS = 100;
 const WIENER_HIST_AMP_MIN = -0.5;
 const WIENER_HIST_AMP_MAX = 2.0;
 
+/**
+ * 容忍滑桿選項（2026-12-12 新增）。全部省略時 = flight-review-rs 預設行為，
+ * 與移植版逐位元一致；放寬是使用者在 UI 明確選擇的，面板會標示非預設設定。
+ */
+export interface WienerToleranceOptions {
+  snr?: number;
+  /**
+   * 激勵容忍 0~100，預設 0（嚴格）。t = 值/100 時篩選門檻為：
+   * - 最少激勵 bin 比例：0.25 - 0.23t（100 時為 0.02，保留最低限度寬頻要求）
+   * - 激勵功率門檻：0.01 × 0.05^t（100 時為 0.0005，寬鬆 20 倍；DC 檢查同此門檻）
+   * - 須有激勵的 1/4 頻帶數：ceil(4 - 3t)（0→4 帶、50→3 帶、100→1 帶）
+   * - 非因果能量上限：0.2 + 0.2t（100 時為 0.4）
+   * - 收斂尾段波動上限：(0.2 + 0.2t) × peak（100 時為 0.4 × peak）
+   * 下限刻意不歸零：完全無激勵的平片段窗口反褶積會爆掉，拉到最寬鬆
+   * 也不該把那種窗口平均進來（實測稀疏 log Exc 全開曾讓 settling 衝到 5+）。
+   */
+  excitationTolerance?: number;
+  /**
+   * 分析窗口長度（秒），預設 1.0；步進為窗口一半，階躍響應仍取前 0.5 秒。
+   * 0（或負值 / Infinity）= 整段模式：整個選取時段當單一窗口（見下方說明）。
+   */
+  windowDurationS?: number;
+  /** 取樣率下限（Hz），預設 50，UI 可下調至 30。兩序列中位數取樣率皆須達此值。 */
+  minSampleRateHz?: number;
+}
+
+interface WienerScreening {
+  minExcitedBinFraction: number;
+  excitedPowerFraction: number;
+  requiredQuarterBands: number;
+  maxNoncausalEnergyFraction: number;
+  maxTailRangeFraction: number;
+  /** 整段模式：跳過激勵/非因果/收斂篩選（舊整段式 fallback 行為） */
+  bypassScreening: boolean;
+}
+
+function screeningFromTolerance(excitationTolerance: number | undefined): WienerScreening {
+  const raw = excitationTolerance ?? 0;
+  const clamped = Number.isFinite(raw) ? Math.min(100, Math.max(0, raw)) : 0;
+  const t = clamped / 100;
+  return {
+    minExcitedBinFraction: WIENER_MIN_EXCITED_BIN_FRACTION - 0.23 * t,
+    excitedPowerFraction: WIENER_EXCITED_POWER_FRACTION * Math.pow(0.05, t),
+    requiredQuarterBands: Math.ceil(4 - 3 * t),
+    maxNoncausalEnergyFraction: WIENER_MAX_NONCAUSAL_ENERGY_FRACTION + 0.2 * t,
+    maxTailRangeFraction: 0.2 + 0.2 * t,
+    bypassScreening: false,
+  };
+}
+
 /** 將 UI 的 SNR 滑桿（10~500，預設 100）換算為 Rust 的 noise floor 係數。 */
 export function wienerNoiseFloorFactorFromSnr(snr: number): number {
   const clamped = Number.isFinite(snr) ? Math.min(500, Math.max(10, snr)) : 100;
@@ -479,7 +529,8 @@ function wienerWindowStep(
   output: Float64Array,
   hann: Float64Array,
   noiseFloorFactor: number,
-  responseLen: number
+  responseLen: number,
+  screening: WienerScreening
 ): Float64Array | null {
   const fftLen = input.length;
   if (
@@ -523,23 +574,31 @@ function wienerWindowStep(
   if (maxPower < 1e-30) return null;
   const noiseFloor = maxPower * noiseFloorFactor;
 
-  // 激勵篩選：DC 要有激勵、至少 25% 正頻率 bin 有激勵、每個 1/4 頻帶都要有激勵。
-  const positivePower: number[] = [];
-  for (let k = 1; k <= fftLen / 2; k++) {
-    positivePower.push(x.real[k] * x.real[k] + x.imag[k] * x.imag[k]);
-  }
-  const excited = (p: number) => p >= maxPower * WIENER_EXCITED_POWER_FRACTION;
-  const dcPower = x.real[0] * x.real[0] + x.imag[0] * x.imag[0];
-  if (dcPower < maxPower * WIENER_EXCITED_POWER_FRACTION) return null;
-  if (
-    positivePower.filter(excited).length <
-    positivePower.length * WIENER_MIN_EXCITED_BIN_FRACTION
-  ) {
-    return null;
-  }
-  const chunkSize = Math.ceil(positivePower.length / 4);
-  for (let s = 0; s < positivePower.length; s += chunkSize) {
-    if (!positivePower.slice(s, s + chunkSize).some(excited)) return null;
+  // 激勵篩選（預設值 = flight-review-rs：DC 要有激勵、至少 25% 正頻率 bin
+  // 有激勵、每個 1/4 頻帶都要有激勵；激勵容忍滑桿放寬這些門檻，見
+  // WienerToleranceOptions）。整段模式 bypassScreening 時整段跳過。
+  if (!screening.bypassScreening) {
+    const positivePower: number[] = [];
+    for (let k = 1; k <= fftLen / 2; k++) {
+      positivePower.push(x.real[k] * x.real[k] + x.imag[k] * x.imag[k]);
+    }
+    const excited = (p: number) => p >= maxPower * screening.excitedPowerFraction;
+    const dcPower = x.real[0] * x.real[0] + x.imag[0] * x.imag[0];
+    if (dcPower < maxPower * screening.excitedPowerFraction) return null;
+    if (
+      positivePower.filter(excited).length <
+      positivePower.length * screening.minExcitedBinFraction
+    ) {
+      return null;
+    }
+    if (screening.requiredQuarterBands > 0) {
+      const chunkSize = Math.ceil(positivePower.length / 4);
+      let excitedBands = 0;
+      for (let s = 0; s < positivePower.length; s += chunkSize) {
+        if (positivePower.slice(s, s + chunkSize).some(excited)) excitedBands += 1;
+      }
+      if (excitedBands < screening.requiredQuarterBands) return null;
+    }
   }
 
   const hReal = new Float64Array(fftLen);
@@ -564,7 +623,8 @@ function wienerWindowStep(
   if (
     !Number.isFinite(totalEnergy) ||
     totalEnergyUnscaled < 1e-30 ||
-    noncausalEnergy > totalEnergy * WIENER_MAX_NONCAUSAL_ENERGY_FRACTION
+    (!screening.bypassScreening &&
+      noncausalEnergy > totalEnergy * screening.maxNoncausalEnergyFraction)
   ) {
     return null;
   }
@@ -591,7 +651,7 @@ function wienerWindowStep(
     if (step[i] < tailMin) tailMin = step[i];
     if (step[i] > tailMax) tailMax = step[i];
   }
-  if (!Number.isFinite(peak) || peak < 1e-10 || tailMax - tailMin > 0.2 * peak) {
+  if (!Number.isFinite(peak) || peak < 1e-10 || (!screening.bypassScreening && tailMax - tailMin > screening.maxTailRangeFraction * peak)) {
     return null;
   }
   return step;
@@ -642,9 +702,21 @@ function buildHistogram(
 export function analyzeWindowedWienerStepResponse(
   setpoint: WienerStepResponseInput,
   actual: WienerStepResponseInput,
-  options?: { snr?: number }
+  options?: WienerToleranceOptions
 ): WienerStepResponseOutcome {
   const noiseFloorFactor = wienerNoiseFloorFactorFromSnr(options?.snr ?? 100);
+  const screening = screeningFromTolerance(options?.excitationTolerance);
+  const minSampleRateHz = (() => {
+    const raw = options?.minSampleRateHz ?? WIENER_MIN_SAMPLE_RATE_HZ;
+    return Number.isFinite(raw) ? Math.min(200, Math.max(1, raw)) : WIENER_MIN_SAMPLE_RATE_HZ;
+  })();
+  // windowDurationS 省略 = 1.0 秒（預設）；0 / 負值 / Infinity = 整段模式。
+  const wholeSegment =
+    options?.windowDurationS !== undefined &&
+    (!Number.isFinite(options.windowDurationS) || options.windowDurationS <= 0);
+  const requestedWindowS = wholeSegment
+    ? Infinity
+    : Math.min(3600, Math.max(0.2, options?.windowDurationS ?? WIENER_WINDOW_DURATION_S));
   const toSeconds = (input: WienerStepResponseInput): { t: Float64Array; v: Float64Array } => {
     const t = new Float64Array(input.timestampsUs.length);
     for (let i = 0; i < t.length; i++) t[i] = input.timestampsUs[i] / 1e6;
@@ -662,24 +734,34 @@ export function analyzeWindowedWienerStepResponse(
   const setpointRate = medianSampleRate(sp.t);
   const gyroRate = medianSampleRate(gy.t);
   const sampleRate = Math.min(setpointRate, gyroRate);
-  if (!Number.isFinite(sampleRate) || sampleRate < WIENER_MIN_SAMPLE_RATE_HZ * (1 - 1e-9)) {
+  if (!Number.isFinite(sampleRate) || sampleRate < minSampleRateHz * (1 - 1e-9)) {
     return {
       ok: false,
-      reason: `insufficient sampling or invalid timestamps: setpoint ${setpointRate.toFixed(2)} Hz, measured rate ${gyroRate.toFixed(2)} Hz; both need at least ${WIENER_MIN_SAMPLE_RATE_HZ.toFixed(0)} Hz`,
+      reason: `insufficient sampling or invalid timestamps: setpoint ${setpointRate.toFixed(2)} Hz, measured rate ${gyroRate.toFixed(2)} Hz; both need at least ${minSampleRateHz.toFixed(0)} Hz (lower the min sample-rate slider to relax)`,
     };
   }
 
   const tStart = Math.max(sp.t[0], gy.t[0]);
   const tEnd = Math.min(sp.t[sp.t.length - 1], gy.t[gy.t.length - 1]);
-  if (tEnd - tStart < WIENER_WINDOW_DURATION_S) {
+  const overlapS = tEnd - tStart;
+  // 整段模式：窗口 = 整個重疊時段、單一窗口、不做篩選，回到舊整段式
+  // 「不管資料好不好都給一條曲線」的 fallback（差別：去均值 + Hann 窗 +
+  // noise floor 正則化，而非舊版微分去直流 + 1/SNR；且不截斷到 2 的冪次）。
+  // 窗口大於重疊時段時同樣退化為單一整段窗口，但篩選維持使用者設定。
+  const effectiveWindowS = wholeSegment ? overlapS : Math.min(requestedWindowS, overlapS);
+  const singleWindow = wholeSegment || requestedWindowS >= overlapS;
+  const minOverlapS = wholeSegment ? WIENER_RESPONSE_DURATION_S : WIENER_WINDOW_DURATION_S;
+  if (overlapS < minOverlapS) {
     return {
       ok: false,
-      reason: `insufficient overlapping data: ${Math.max(0, tEnd - tStart).toFixed(2)} s; need at least ${WIENER_WINDOW_DURATION_S.toFixed(1)} s`,
+      reason: `insufficient overlapping data: ${Math.max(0, overlapS).toFixed(2)} s; need at least ${minOverlapS.toFixed(1)} s`,
     };
   }
+  if (wholeSegment) screening.bypassScreening = true;
+  const minWindows = singleWindow ? 1 : WIENER_MIN_WINDOWS;
 
-  const windowSamples = Math.round(WIENER_WINDOW_DURATION_S * sampleRate);
-  const stepSamples = Math.round(WIENER_STEP_DURATION_S * sampleRate);
+  const windowSamples = Math.max(4, wholeSegment ? Math.floor(effectiveWindowS * sampleRate) : Math.round(effectiveWindowS * sampleRate));
+  const stepSamples = Math.max(1, Math.round((effectiveWindowS / 2) * sampleRate));
   const responseSamples = Math.round(WIENER_RESPONSE_DURATION_S * sampleRate);
   if (windowSamples < 4 || stepSamples === 0 || responseSamples === 0) {
     return { ok: false, reason: 'sampling cannot form a usable analysis window' };
@@ -693,32 +775,39 @@ export function analyzeWindowedWienerStepResponse(
   while (tStart + (offset + windowSamples - 1) / sampleRate <= tEnd) {
     attemptedWindows += 1;
     const start = tStart + offset / sampleRate;
-    const spWin = resampleCoveredWindow(sp.t, sp.v, setpointRate, sampleRate, start, windowSamples);
-    const gyWin = resampleCoveredWindow(gy.t, gy.v, gyroRate, sampleRate, start, windowSamples);
-    if (spWin && gyWin) {
+    // 整段模式不做 coverage 檢查（間隙直接線性插值跨過，同舊整段式）；
+    // 一般窗口維持 Rust 的 covered-window 檢查。
+    const spWin = wholeSegment
+      ? resampleUniform(sp.t, sp.v, sampleRate, start, start + (windowSamples - 1) / sampleRate + 0.5 / sampleRate).subarray(0, windowSamples)
+      : resampleCoveredWindow(sp.t, sp.v, setpointRate, sampleRate, start, windowSamples);
+    const gyWin = wholeSegment
+      ? resampleUniform(gy.t, gy.v, sampleRate, start, start + (windowSamples - 1) / sampleRate + 0.5 / sampleRate).subarray(0, windowSamples)
+      : resampleCoveredWindow(gy.t, gy.v, gyroRate, sampleRate, start, windowSamples);
+    if (spWin && gyWin && spWin.length === windowSamples && gyWin.length === windowSamples) {
       coveredWindows += 1;
-      const step = wienerWindowStep(spWin, gyWin, hann, noiseFloorFactor, responseSamples);
+      const step = wienerWindowStep(spWin, gyWin, hann, noiseFloorFactor, responseSamples, screening);
       if (step) allStepResponses.push(step);
     }
+    if (singleWindow) break;
     offset += stepSamples;
   }
 
-  if (allStepResponses.length < WIENER_MIN_WINDOWS) {
-    if (attemptedWindows < WIENER_MIN_WINDOWS) {
+  if (allStepResponses.length < minWindows) {
+    if (attemptedWindows < minWindows) {
       return {
         ok: false,
-        reason: `only ${attemptedWindows} overlapping analysis windows; need at least ${WIENER_MIN_WINDOWS}`,
+        reason: `only ${attemptedWindows} overlapping analysis windows; need at least ${minWindows}`,
       };
     }
-    if (coveredWindows < WIENER_MIN_WINDOWS) {
+    if (coveredWindows < minWindows) {
       return {
         ok: false,
-        reason: `only ${coveredWindows} windows have contiguous finite setpoint and measured-rate data; need at least ${WIENER_MIN_WINDOWS}; gaps or unavailable values prevent analysis`,
+        reason: `only ${coveredWindows} windows have contiguous finite setpoint and measured-rate data; need at least ${minWindows}; gaps or unavailable values prevent analysis`,
       };
     }
     return {
       ok: false,
-      reason: `only ${allStepResponses.length} of ${coveredWindows} windows meet excitation and response-quality criteria; need at least ${WIENER_MIN_WINDOWS}; insufficient excitation or noncausal/unsettled responses cannot produce a useful estimate`,
+      reason: `only ${allStepResponses.length} of ${coveredWindows} windows meet excitation and response-quality criteria; need at least ${minWindows}; insufficient excitation or noncausal/unsettled responses cannot produce a useful estimate`,
     };
   }
 

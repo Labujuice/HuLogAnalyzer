@@ -404,11 +404,16 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
         //    注意 tRef 可能被降採樣到 50,000 點以下，所以 gyro 也必須用原始
         //    序列，不可用 tRef / yAct。
         const snr = req.snr || 100;
+        const wienerTolerance = {
+          excitationTolerance: req.excitationTolerance,
+          windowDurationS: req.windowDurationS,
+          minSampleRateHz: req.minSampleRateHz,
+        };
         const [startIdxSet, endIdxSet] = sliceByTimeRange(tSetRaw, req.timeStartUs, req.timeEndUs);
         const wienerOutcome = analyzeWindowedWienerStepResponse(
           { timestampsUs: tSetRaw.subarray(startIdxSet, endIdxSet), values: ySetRaw.subarray(startIdxSet, endIdxSet) },
           { timestampsUs: tActRaw.subarray(startIdxAct, endIdxAct), values: yActRaw.subarray(startIdxAct, endIdxAct) },
-          { snr }
+          { snr, ...wienerTolerance }
         );
         // 注意：TS 對 `!outcome.ok` / 三元運算子不做 discriminated union 縮小，
         // 這裡一律用 `=== true` / `=== false` 判斷，否則取 .response / .reason 會報錯。

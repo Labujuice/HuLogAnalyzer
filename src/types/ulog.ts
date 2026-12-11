@@ -89,7 +89,7 @@ export type WorkerRequest =
   | { type: 'PARSE_FILE'; buffer: ArrayBuffer }
   | { type: 'GET_TOPIC_DATA'; topicName: string; multiId: number; fields: string[] }
   | { type: 'COMPUTE_FFT'; requestId: string; topicName: string; multiId: number; fieldName: string; timeStartUs: number; timeEndUs: number }
-  | { type: 'ALIGN_PID_DATA'; requestId: string; setpointTopic: string; setpointField: string; actualTopic: string; actualField: string; timeStartUs: number; timeEndUs: number; snr?: number }
+  | { type: 'ALIGN_PID_DATA'; requestId: string; setpointTopic: string; setpointField: string; actualTopic: string; actualField: string; timeStartUs: number; timeEndUs: number; snr?: number; excitationTolerance?: number; windowDurationS?: number; minSampleRateHz?: number }
   | { type: 'RUN_CUSTOM_CALC'; requestId: string; config: any };
 
 export type WorkerResponse =
