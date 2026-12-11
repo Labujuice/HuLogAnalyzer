@@ -8,7 +8,7 @@
 import { ULogParser } from '../parser/ULogParser';
 import { lttbDownsample, getLttbIndices, sliceByTimeRange, quatToEuler } from '../parser/utils';
 import { computeFFTAmplitude } from '../parser/fft';
-import { computeRMSE, computeCorrelation, detectLagUs, interpolateSeries, estimateImpulseResponse, integrateImpulseResponse } from '../parser/mathUtils';
+import { computeRMSE, computeCorrelation, detectLagUs, interpolateSeries, analyzeWindowedWienerStepResponse } from '../parser/mathUtils';
 import { executeCustomCalculation } from '../parser/customCalcParser';
 import type { WorkerRequest, WorkerResponse } from '../types/ulog';
 
@@ -386,42 +386,57 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
         const rmse = computeRMSE(yAct, ySetFinal);
         const corr = computeCorrelation(yAct, ySetFinal);
 
-        // 4. 計算維納反褶積估計的階躍響應
-        //    修正：Wiener 不再吃預先插值到 gyro 時間軸 tRef 的對齊序列。
-        //    舊版有兩個問題：(a) Wiener 對建在 gyro 網格上，setpoint 是從
-        //    50 Hz 內插成 100 Hz 的人造序列；(b) 序列取樣間隔是 gyro 的 dt，
-        //    但面板切圖時用的也是 tRef 的 dt，Wiener 序列自身的 dt 沒有跟著
-        //    資料走。
-        //    新版在 setpoint 的原始網格上建 Wiener 對：輸入用原始 setpoint
-        //    切片（不經插值、不平移 lagUs），只把 actual 序列插值到這個
-        //    setpoint 原始網格上，再呼叫 estimateImpulseResponse。Wiener 序列
-        //    自身的取樣間隔 wienerDtSec 一併回傳，面板切 0–0.8 秒圖時用它而非
-        //    tRef 推導的 avgDtSec。
-        //    注意 — 刻意不做 lag 補償：flight-review-rs 的 analyze_axis 完全
-        //    不做滯後補償，而本分支的整段式 Wiener（微分 + Hann 窗 + 循環 FFT
-        //    + 直接累加）對輸入平移極度敏感。實測 log 05331af8：把 lagUs 平移
-        //    進 Wiener 輸入會讓脈衝響應峰值落在 t≈0 而繞回循環緩衝區尾端，
-        //    直接累加只剩約一半階躍（roll 收斂 0.54、與參考值 RMSE 0.42；
-        //    pitch 0.62 / RMSE 0.30），比舊版（roll RMSE 0.048、pitch 0.037）
-        //    差一個數量級；不平移的原始序列則為 roll RMSE 0.042、pitch 0.072。
-        //    滯後補償只保留給 RMSE / 相關性 / 圖表顯示與 FFT（ySetFinal /
-        //    yAct），不進入 Wiener——與 PR #10 修正學到的教訓一致。
-        //    mathUtils.ts 未更動；integrateImpulseResponse 仍為直接累加，
-        //    真實 log 驗證（見 UPDATE_LOG）顯示 0–0.5 秒圖與 flight-review-rs
-        //    參考值的 RMSE 約 0.04–0.07，證實直接累加在此區間是正確的
-        //    （乘上 dt 的版本反而只剩約 0.01，完全錯誤）。
+        // 4. 計算視窗化維納反褶積階躍響應（移植自 flight-review-rs）。
+        //    關鍵修正：Wiener 分析必須吃「原始、未經滯後平移」的 setpoint / gyro
+        //    序列（各自的原始時間戳），絕不能吃預先插值到 gyro 時間軸 tRef 的
+        //    對齊序列，也不能把 lagUs 平移到原始 setpoint 時間戳上。原因有二：
+        //    (a) 對齊序列的中位數 dt 是 gyro 的 dt（約 83.33 Hz），
+        //    analyzeWindowedWienerStepResponse 用 min(setpoint 中位數取樣率,
+        //    gyro 中位數取樣率) 當取樣率，視窗因此橫跨 0–41.7 Hz Nyquist、頻格
+        //    數翻倍，但 setpoint 頻寬不變，激勵篩選全數拒絕（實測：0/212 視窗）。
+        //    (b) 把 lagUs 平移到原始 setpoint 時間戳上一樣會失敗（實測：roll
+        //    1/214、pitch 0/214 視窗通過）：平移改變了輸入相對於輸出的相位，
+        //    響應看起來像非因果，觸發非因果能量 ≤20% 的篩選。flight-review-rs
+        //    的 analyze_axis 完全不做滯後補償，直接用原始序列、內部自行重採樣
+        //    到共同網格；不平移的原始序列實測 roll 14、pitch 21 視窗，與參考
+        //    值一致（RMSE ~2e-16）。滯後補償只保留給 RMSE / 相關性 / 圖表顯示
+        //    與 FFT（ySetFinal / yAct），不進入 Wiener。
+        //    注意 tRef 可能被降採樣到 50,000 點以下，所以 gyro 也必須用原始
+        //    序列，不可用 tRef / yAct。
         const snr = req.snr || 100;
         const [startIdxSet, endIdxSet] = sliceByTimeRange(tSetRaw, req.timeStartUs, req.timeEndUs);
-        const tSetSlice = tSetRaw.subarray(startIdxSet, endIdxSet);
-        const ySetSlice = ySetRaw.subarray(startIdxSet, endIdxSet) instanceof Float32Array
-          ? (ySetRaw.subarray(startIdxSet, endIdxSet) as Float32Array)
-          : new Float32Array(ySetRaw.subarray(startIdxSet, endIdxSet));
-        const yActOnSetGrid = interpolateSeries(tActRaw, yActRaw, tSetSlice);
-        const impulse = estimateImpulseResponse(ySetSlice, yActOnSetGrid, tSetSlice, snr);
-        const wienerStep = integrateImpulseResponse(impulse);
-        const wienerDtSec = tSetSlice.length > 1
-          ? (tSetSlice[tSetSlice.length - 1] - tSetSlice[0]) / (tSetSlice.length - 1) / 1e6
-          : 0;
+        const wienerOutcome = analyzeWindowedWienerStepResponse(
+          { timestampsUs: tSetRaw.subarray(startIdxSet, endIdxSet), values: ySetRaw.subarray(startIdxSet, endIdxSet) },
+          { timestampsUs: tActRaw.subarray(startIdxAct, endIdxAct), values: yActRaw.subarray(startIdxAct, endIdxAct) },
+          { snr }
+        );
+        // 注意：TS 對 `!outcome.ok` / 三元運算子不做 discriminated union 縮小，
+        // 這裡一律用 `=== true` / `=== false` 判斷，否則取 .response / .reason 會報錯。
+        let wienerStepResponse;
+        if (wienerOutcome.ok === true) {
+          wienerStepResponse = {
+            timeS: wienerOutcome.response.timeS,
+            meanResponse: wienerOutcome.response.meanResponse,
+            windowCount: wienerOutcome.response.windowCount,
+            sampleRateHz: wienerOutcome.response.sampleRateHz,
+            histogramTimeBins: wienerOutcome.response.histogramTimeBins,
+            histogramAmplitudeBins: wienerOutcome.response.histogramAmplitudeBins,
+            histogramCounts: wienerOutcome.response.histogramCounts,
+          };
+        } else {
+          wienerStepResponse = {
+            timeS: new Float64Array(0),
+            meanResponse: new Float64Array(0),
+            windowCount: 0,
+            sampleRateHz: 0,
+            histogramTimeBins: new Float64Array(0),
+            histogramAmplitudeBins: new Float64Array(0),
+            histogramCounts: new Uint32Array(0),
+            unavailableReason: wienerOutcome.reason,
+          };
+        }
+        // 相容舊欄位：wienerStep 現在是平均階躍響應（0.5 秒內），供舊呼叫端使用。
+        const wienerStep = new Float32Array(wienerStepResponse.meanResponse);
 
         // 5. 計算頻域幅值頻譜 (FFT)
         const avgDtSec = (tRef[tRef.length - 1] - tRef[0]) / (tRef.length - 1) / 1e6;
@@ -445,7 +460,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
           corr,
           lagUs,
           wienerStep: wienerStepCopy,
-          wienerDtSec,
+          wienerStepResponse,
           fftFrequencies: fftSet.frequencies,
           fftSetpointAmplitudes: fftSet.amplitudes,
           fftActualAmplitudes: fftAct.amplitudes
@@ -456,7 +471,12 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
           tRefCopy.buffer as ArrayBuffer,
           ySetFinalCopy.buffer as ArrayBuffer,
           yActCopy.buffer as ArrayBuffer,
-          wienerStepCopy.buffer as ArrayBuffer
+          wienerStepCopy.buffer as ArrayBuffer,
+          wienerStepResponse.timeS.buffer as ArrayBuffer,
+          (wienerStepResponse.meanResponse as Float64Array).buffer as ArrayBuffer,
+          wienerStepResponse.histogramTimeBins.buffer as ArrayBuffer,
+          wienerStepResponse.histogramAmplitudeBins.buffer as ArrayBuffer,
+          wienerStepResponse.histogramCounts.buffer as ArrayBuffer
         ];
         if (fftSet.frequencies.buffer) {
           transferables.push(fftSet.frequencies.buffer as ArrayBuffer);

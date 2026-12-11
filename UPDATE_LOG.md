@@ -4,6 +4,42 @@
 
 ---
 
+## [Branch: 1211_wiener_step_response_v2] 取代 PR #10 的新分支（視窗化 Wiener 階躍響應＋全面版號更新）
+* **日期**：2026-12-11
+* **更新狀態**：準備合併 (Bump version to `0.2.4`)
+* **更新項目明細**：
+  * **🔀 取代 PR #10**：本分支取代 PR #10（分支 `1211_wiener_step_response_port`）。PR #10 遠端 head 為 snapshot commit（推送未帶 git history），GitHub 顯示 mergeable: dirty；改以本分支重新自 `main` @ `f7c42d5` 切出，內容與 rebase 後的 PR #10 相同，PR #10 關閉後不再合併。舊分支不刪除。
+  * **🔀 Rebase / 衝突解決（6 檔，基底 `main` @ `f7c42d5`，已含合併的 PR #11）**：
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`：保留 PR #11 的 `0.2.3` 歷史不動，本分支新節置頂，版本改為 `0.2.4`。
+    * `src/components/PidResponsePanel.tsx`：PR #11 的整段式 Wiener（`wienerStep` + `wienerDtSec`）由本分支的視窗化 Wiener 取代，面板 Wiener 模式只畫 `wienerStepResponse`（合格窗口平均階躍響應）。
+    * `src/types/ulog.ts`：移除 `wienerDtSec`（rebase 後無任何使用處，不留 dead plumbing）。
+    * `src/workers/ulogWorker.ts`：Wiener 改吃原始、未經滯後平移的 setpoint / gyro 序列（各自原始時間戳），`analyzeWindowedWienerStepResponse` 內部自行重採樣；滯後補償只保留給 RMSE / 相關性 / 圖表顯示與 FFT，不進入 Wiener。
+    * `src/workers/workerBridge.ts`：配合移除 `wienerDtSec` 傳遞，改傳 `wienerStepResponse`。
+  * **🔢 全面版號更新至 `0.2.4`**（取代舊做法「`package.json` 不更動」；本次把所有版號位置一次對齊）：
+    * `package.json`：`0.2.2` → `0.2.4`。
+    * `package-lock.json`：頂層與 `packages[""]` 兩處 `0.2.1`（stale：`package.json` 升到 `0.2.2` 時未同步更新）→ `0.2.4`；未升級任何依賴，未跑 `npm install`。
+    * `src/components/LandingPage.tsx` / `src/components/TopBar.tsx`：硬編碼 UI 字串 `v1.3.1_20260711` → `v1.3.4_20261211`（依 README §4，合併 / 發佈時兩處須同步更新）。
+    * ⚠️ **UI 字串對應為推論，請 Kenny 確認**：日誌既有對應為 `0.2.0` ↔ `v1.3.0_20260708`、`0.2.1` ↔ `v1.3.1_20260711`（`v1.3.<n>_<日期>`）；`0.2.2` 與 `0.2.3` 兩步皆未更新 UI 字串（正是本次補上的缺口），故按 pattern 推得 `0.2.4` → `v1.3.4_20261211`。若 Kenny 想要不同的 UI 版號字串，請直接指正。
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`：本節即為新版號紀錄；PR #11 的 `0.2.3` 歷史保留不動。
+    * `dist/`：僅為 build 產物，不手改；`npm run build` 重新產生（含更新後的日誌副本與新 hash 的 bundle 檔名）。
+  * **🧪 驗證（真實 log `05331af8`，review.px4.io，四旋翼 110 秒，全時段、SNR=100，實際走 Worker 路徑 `ALIGN_PID_DATA`）**：`npm run test:wiener` 15 項全數通過；`npm run build` 通過。Roll：14 合格窗口、取樣率 50 Hz、收斂 1.024 / 峰值 1.032，與 flight-review-rs 參考值 RMSE 7.8e-16。Pitch：21 窗口、收斂 0.943 / 峰值 0.962，RMSE 1.2e-15。Yaw：0/214 窗口、正確回傳 unavailable（激勵不足），與參考值一致（參考值亦無 yaw 曲線）。
+
+---
+
+## [Branch: 1211_wiener_step_response_port] Worker 資料傳遞 Bug 修正（Wiener 改吃原始序列）
+* **日期**：2026-12-11
+* **更新狀態**：修正中 / 準備合併 (Bump version to `0.2.4`)
+* **更新項目明細**：
+  * **🐛 Worker 資料傳遞 Bug 修正 (ulogWorker `ALIGN_PID_DATA`)**：
+    * **問題**：Wiener 分析吃的是預先插值到 gyro 時間軸 `tRef` 的對齊序列（`ySetFinal` / `yAct`）。`analyzeWindowedWienerStepResponse` 用 `min(setpoint 中位數取樣率, gyro 中位數取樣率)` 當取樣率，對齊後序列的中位數 dt 是 gyro 的 dt（約 83.33 Hz），視窗因此橫跨 0–41.7 Hz Nyquist、頻格數翻倍，但 setpoint 頻寬不變，激勵篩選全數拒絕。真實 log（review.px4.io 四旋翼 110 秒）驗證：roll / pitch / yaw 皆為 0/212 視窗通過、回傳 UNAVAILABLE；同一份 log 的原始序列餵入移植版數學函式時，roll 14 視窗、pitch 21 視窗，與 flight-review-rs 參考值 RMSE 約 2e-16，證明移植數學正確、問題只在 Worker 餵的資料。
+    * **修正**：Wiener 改吃原始序列：setpoint 與 gyro 皆用原始時間戳＋原始值，不經插值對齊、不平移 lagUs，兩者皆切到使用者選取的時間範圍。`analyzeWindowedWienerStepResponse` 內部自行重採樣到共同網格，與 flight-review-rs `analyze_axis` 直接用原始序列的做法一致。對齊序列（`ySetFinal` / `yAct`）只保留給 RMSE / 相關性 / 滯後 / 圖表顯示與 FFT。
+    * **為什麼不平移 lagUs**：第一版修正曾把 lagUs 平移到原始 setpoint 時間戳上，實測仍失敗（roll 1/214、pitch 0/214 視窗通過）。平移改變了輸入相對於輸出的相位，響應看起來像非因果，觸發非因果能量 ≤20% 的篩選。flight-review-rs 完全不做滯後補償；不平移的原始序列實測 roll 14、pitch 21 視窗，與參考值一致（RMSE 約 2e-16）。滯後補償只保留給 RMSE / 相關性 / 圖表顯示，不進入 Wiener。
+    * **附帶修正**：gyro 也不再用可能被降採樣到 50,000 點的 `tRef` / `yAct`，改用原始 `tActRaw` / `yActRaw` 切片。
+    * **數學函式未更動**：`analyzeWindowedWienerStepResponse` 的取樣率推導（`min` 兩者中位數取樣率）維持不變，因為它本來就是為原始序列設計的；修 Worker 的餵料方式才是對症的修正。
+  * **🔀 Rebase 註記（2026-12-11）**：本分支 rebase 到 `main` @ `f7c42d5`（已含合併的 PR #11）。PR #11 的整段式 Wiener（`wienerStep` + `wienerDtSec`）已被本分支的視窗化 Wiener 取代：面板 Wiener 模式只畫 `wienerStepResponse`（合格窗口平均階躍響應），Worker 只餵未經平移的原始序列；`wienerDtSec` 在 rebase 後無任何使用處，故自 types / workerBridge 移除（不留 dead plumbing）。版本改為 `0.2.4`，因 PR #11 已佔用 `0.2.3`；`package.json` 不更動（沿用本 repo 做法）。
+
+---
+
 ## [Branch: 1211_fix_worker_step_response_main] (基於 `main` 分支切出)
 * **日期**：2026-12-11
 * **更新狀態**：已完成開發 / 準備合併 (Bump version to `0.2.3`)
@@ -23,6 +59,29 @@
   * **⚠️ 已知限制**：
     * 整段式 Wiener 沒有激勵篩選，yaw 仍會憑空畫出一條曲線（收斂約 0.809，與舊版 0.811 相同），而 flight-review-rs 因激勵不足正確拒絕 yaw；要修需採用 PR #10 的視窗化篩選做法，本分支範圍外。
     * 整段式 Wiener 的脈衝響應核很窄（約 5 個樣本），對輸入時間偏移敏感；未來若要接 lag 補償，需改用視窗化做法或先把核移離 t=0 再累加，不可直接平移輸入。
+---
+
+## [Branch: 1211_wiener_step_response_port] (基於 `main` 分支切出)
+* **日期**：2026-12-11
+* **更新狀態**：已完成開發 / 準備合併 (Bump version to `0.2.4`)
+* **更新項目明細**：
+  * **🎯 視窗化 Wiener 階躍響應移植自 flight-review-rs (mathUtils & fft)**：
+    * **演算法對齊**：將 PX4 `flight-review-rs` 的 `pid_step_response.rs` / `dsp.rs` 移植為 TypeScript（`analyzeWindowedWienerStepResponse`）。1.0 秒窗口、每 0.5 秒跳一次、去均值、Hann 窗（分母為 n，與 Rust 一致）、FFT 後以 `H(f) = Y·conj(X) / (|X|^2 + noise_floor)` 做 Wiener 反褶積，noise floor 為最大功率的 0.1%，再 IFFT 回脈衝響應、累加積分得到 0.5 秒階躍響應。
+    * **窗口篩選與平均**：只保留通過篩選的窗口（取樣率 ≥50 Hz、至少 3 個合格窗口、DC 有激勵、至少 25% 頻帶有激勵、每個 1/4 頻帶都有激勵、非因果能量 ≤20%、尾段收斂），合格窗口取平均，並產生 100×100 直方圖（時間 0–0.5 秒、振幅 -0.5–2.0）。
+    * **通用 FFT**：Rust 用 rustfft 可處理任意視窗長度，原有 `complexFFT` 只支援 2 的冪次方，因此在 `fft.ts` 新增 Float64 通用 `fftComplex` / `ifftComplex`（2 的冪次方走 Radix-2，否則走直接 DFT）。
+    * **舊版 Wiener 保留**：舊的 `estimateImpulseResponse` / `integrateImpulseResponse` 仍保留匯出，時域窗口法（Time Window）完全不受影響。
+  * **🐛 Lag 補償 Bug 修正 (ulogWorker)**：
+    * 舊版在 `ALIGN_PID_DATA` 中用 lag 補償「前」的 setpoint（`ySetAligned`）算 Wiener，新版一律改用 lag 補償後的 `ySetFinal`，避免相位延遲污染系統識別。
+    * ⚠️ 後續修正（見本檔頂部同分支新節）：上述做法仍有問題——Wiener 吃對齊序列會讓取樣率被誤判為 gyro 的 83.33 Hz，導致全數窗口被拒；現已改為餵未經平移的原始序列。把 lagUs 平移到原始 setpoint 時間戳上也一樣失敗（非因果能量篩選），故 Wiener 完全不做滯後補償。
+  * **🖥️ 面板顯示 (PidResponsePanel & workerBridge & types)**：
+    * Wiener 模式改畫合格窗口的平均階躍響應，並在圖表上方顯示合格窗口數與取樣率；不合格時不再靜默顯示空圖，而是直接顯示原因（例如激勵不足或取樣率不足）。
+    * SNR 滑桿保留並重新對應：noise floor 係數 = `1e-3 × (100 / SNR)`，SNR=100 時等於 Rust 預設值，滑桿上有文字說明，不留無作用的控制項。
+  * **🧪 合成測試 (src/parser/__tests__/wienerStepResponse.test.ts，`npm run test:wiener`)**：
+    * 對照 Rust 測試：寬頻訊號增益 0.5 / 1.0 / 2.0 誤差 <8%（各 15 個窗口）；一階 50ms 系統在 50 / 100 / 250 Hz 下 RMSE 分別為 0.0560 / 0.0152 / 0.0513（門檻 <0.08）；常數與窄頻正弦訊號正確被拒絕；10 Hz 取樣、0.4 秒重疊、空資料也都有明確的拒絕原因。
+    * 真實 log（review.px4.io 下載，未提交進 repo）：四旋翼 110 秒 log 上 roll 14 個窗口、pitch 21 個窗口皆成功，階躍響應收斂到約 1.02 / 0.95；yaw 因激勵不足被正確拒絕。固定翼巡航 log 則因激勵不足或中位數取樣率 49.98 Hz（低於 50 Hz 門檻）被拒絕，屬於 Rust 演算法本身的保守篩選行為。
+  * **⚠️ 已知限制**：
+    * 直接 DFT 為 O(N²)，視窗通常數百點可接受；若未來視窗上千點，應改用混合基數 FFT 或先降採樣。
+    * 名目 50 Hz 的 log 實際中位數取樣率可能只有 49.98 Hz，會被 50 Hz 門檻拒絕（與 Rust 行為一致）；如需放寬門檻請另開議題決定。
 
 ## [Branch: 0828_custom_calc_euler_angles] (基於 `main` 分支切出)
 * **日期**：2026-08-28
