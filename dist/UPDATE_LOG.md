@@ -23,7 +23,7 @@
     * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`：本節即為新版號紀錄；PR #11 的 `0.2.3` 歷史保留不動。
     * `dist/`：僅為 build 產物，不手改；`npm run build` 重新產生（含更新後的日誌副本與新 hash 的 bundle 檔名）。
   * **📦 編譯並部署 `dist/`（2026-12-11）**：依 Kenny 指示，已以 `npm run build` 編譯並將 `dist/` 部署（commit）進本 PR 分支 `1211_wiener_step_response_v2`，版本 `0.2.4` / UI `v1.3.4_20261211`；`dist/` 現在包含在本 PR 內，不再只是合併時才重新 build。`dist/index.html` 使用相對路徑（`./assets/...`），可離線雙擊開啟。
-  * **🧪 驗證（真實 log `05331af8`，review.px4.io，四旋翼 110 秒，全時段、SNR=100，實際走 Worker 路徑 `ALIGN_PID_DATA`）**：`npm run test:wiener` 15 項全數通過；`npm run build` 通過。Roll：14 合格窗口、取樣率 50 Hz、收斂 1.024 / 峰值 1.032，與 flight-review-rs 參考值 RMSE 7.8e-16。Pitch：21 窗口、收斂 0.943 / 峰值 0.962，RMSE 1.2e-15。Yaw：0/214 窗口、正確回傳 unavailable（激勵不足），與參考值一致（參考值亦無 yaw 曲線）。
+  * **🧪 驗證（真實 log `05331af8`，review.px4.io，四旋翼 110 秒，全時段、SNR=100，實際走 Worker 路徑 `ALIGN_PID_DATA`）**：`npm run test:wiener` 14 項全數通過；`npm run build` 通過。Roll：14 合格窗口、取樣率 50 Hz、收斂 1.024 / 峰值 1.032，與 flight-review-rs 參考值 RMSE 7.8e-16。Pitch：21 窗口、收斂 0.943 / 峰值 0.962，RMSE 1.2e-15。Yaw：0/214 窗口、正確回傳 unavailable（激勵不足），與參考值一致（參考值亦無 yaw 曲線）。
 
 ---
 
