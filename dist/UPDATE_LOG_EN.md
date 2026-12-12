@@ -4,6 +4,31 @@ This file is used to document and manage update items prior to every Merge Reque
 
 ---
 
+## [Branch: 1212_wiener_tolerance_sliders] Wiener Tolerance Sliders (Excitation / Window / Sample Rate) + Comprehensive Version Update (Cut from main branch `8f7dcbf`)
+* **Date**: 2026-12-12
+* **Status**: Pending Merge (Bump version to `0.2.5`)
+* **Changelog Details**:
+  * **🎚️ Three tolerance sliders (PID panel Wiener mode, next to SNR)**: Kenny's real log was rejected outright because its measured rate is 47.80 Hz < 50 Hz (setpoint 50.57 Hz), and logs inherently carry error, so flexibility is needed. All defaults keep flight-review-rs behavior; relaxing is an explicit user choice, and the chart status line flags non-default settings in amber with the qualified window count.
+    * **Exc excitation tolerance 0-100 (default 0)**: at t=value/100, min excited-bin fraction 0.25→0.02, excited-power threshold 0.01→0.0005 (20x looser), required excited quarter-bands 4→1, max noncausal energy 0.2→0.4, settling-tail range cap 0.2→0.4x peak. Floors deliberately do not reach zero, so completely unexcited flat windows cannot blow up the average; pulling too far can still distort settling (see verification), so adjust gradually.
+    * **Win window size (default 1s)**: 1 / 1.5 / 2 / 3 / 4 / 6 / 8 / 12 / 16s / All, step = half window, step response still the first 0.5s. Larger windows dilute more with flat segments and do not necessarily pass screening more easily (on the sparse log, enlarging alone gave 0 windows; combined with Exc relaxation it worked). **All = whole-segment mode**: the entire selected range as a single window, no excitation/noncausal/settling screening, no coverage check — the old whole-segment "always draw a curve" fallback (differences: demean + Hann + noise-floor regularization instead of differentiation + 1/SNR, and no truncation to a power of two).
+    * **Min sample-rate floor 5-50 Hz (default 50)**: both series' median rates must reach the floor; analysis resamples at the lower of the two. Kenny's 47.80 Hz log passes the sampling gate once the floor is pulled below 47; the 5 Hz bottom end keeps the feature general for low-rate attitude/position loops (rarely useful in practice) — at low rates, enlarge the Win window too, otherwise a window holds too few samples and the 0.5s response resolution is very coarse. The unavailable reason shows the current floor.
+  * **⚡ Large-window FFT performance guard**: `fftComplex`/`ifftComplex` use Bluestein chirp-Z for non-power-of-two lengths >1024 (numerically equivalent to direct DFT, test maxDiff 3e-11), avoiding O(N^2) direct DFT freezing the worker at large windows / whole-segment mode; the small-length path is unchanged, so default behavior is bit-identical.
+  * **🔢 Comprehensive version update to `0.2.5`**:
+    * `package.json`: `0.2.4` → `0.2.5`.
+    * `package-lock.json`: both root entries (top-level and `packages[""]`) `0.2.4` → `0.2.5`; no dependency upgraded.
+    * `src/components/LandingPage.tsx` / `src/components/TopBar.tsx`: UI strings `v1.3.4_20261211` → `v1.3.5_20261212` (both together per README §4).
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`: this section on top, old version history kept.
+    * `dist/`: rebuilt with `npm run build` and deployed into this branch (relative paths, opens offline by double-clicking).
+  * **🧪 Verification**:
+    * `npm run test:wiener` 22/22 passed (original 14 default-behavior tests unchanged + 8 new: 40 Hz relaxed floor, 10 Hz/5 Hz low-rate with larger windows, 5 Hz with 1s tiny-window guard, five-tone sine Exc relaxation, 4s window, whole-segment single window, Bluestein large-FFT equivalence); `npm run build` passed.
+    * Real log `05331af8` at defaults (worker path): roll 14 windows settling 1.024, pitch 21 windows 0.943, yaw 0/214 unavailable — identical to pre-merge.
+    * Synthetic low-rate identity: 10 Hz (Win 8s) and 5 Hz (Win 16s) are both rejected by the 50 Hz floor at defaults and pass with Min lowered to 5 (21 / 9 windows, tail ≈1.0); 5 Hz with the default 1s window (only 5 samples) honestly reports unavailable instead of drawing a fake curve.
+    * Real log `01349a1e` (49.98 Hz): all axes rejected on sampling at defaults; Min at 30 passes the sampling gate (excitation screening then decides, 0-1/1114 windows); Min 30 + All gives curves on all axes (settling roll 0.985 / pitch 1.017 / yaw 0.511).
+    * Sparse log `3289aa9b`: defaults roll 4 / pitch 13 / yaw 1 windows; Exc 50 gives 41 / 83 / 13 windows (pitch settling 0.991); Win 4s + Exc 50 gives 6 / 11 / 0 windows (settling 0.885 / 0.815); All settling 0.957 / 0.844 / 0.745. Exc at 100 explodes window counts but yaw settling shoots to 4.834 — proof tolerance must be adjusted gradually, not trusted fully open.
+    * Extreme-sparse real log `d28bc3e5` (679.6s): defaults 0/982 unavailable on all axes; All gives curves on all axes (settling 0.924 / 0.853 / 0.619), ~0.4s per axis (Bluestein in effect).
+
+---
+
 ## [Branch: 1211_wiener_step_response_v2] Replacement for PR #10 (Windowed Wiener Step Response + Comprehensive Version Update)
 * **Date**: 2026-12-11
 * **Status**: Pending Merge (Bump version to `0.2.4`)

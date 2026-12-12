@@ -214,7 +214,8 @@ export class ULogWorkerBridge {
     actualField: string,
     timeStartUs: number,
     timeEndUs: number,
-    snr?: number
+    snr?: number,
+    wienerTolerance?: { excitationTolerance?: number; windowDurationS?: number; minSampleRateHz?: number }
   ): Promise<{
     timestamps: Float64Array;
     setpointAligned: Float32Array;
@@ -250,6 +251,9 @@ export class ULogWorkerBridge {
         timeStartUs,
         timeEndUs,
         snr,
+        excitationTolerance: wienerTolerance?.excitationTolerance,
+        windowDurationS: wienerTolerance?.windowDurationS,
+        minSampleRateHz: wienerTolerance?.minSampleRateHz,
       };
       this.worker!.postMessage(req);
     });

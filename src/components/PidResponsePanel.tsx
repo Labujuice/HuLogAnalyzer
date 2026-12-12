@@ -124,6 +124,20 @@ function extractStepResponses(
   return steps;
 }
 
+// Wiener 窗口滑桿檔位（秒）；0 = 整段模式（單一窗口、不篩選，舊整段式 fallback）
+const WIENER_WINDOW_STEPS: { label: string; value: number }[] = [
+  { label: '1s', value: 1 },
+  { label: '1.5s', value: 1.5 },
+  { label: '2s', value: 2 },
+  { label: '3s', value: 3 },
+  { label: '4s', value: 4 },
+  { label: '6s', value: 6 },
+  { label: '8s', value: 8 },
+  { label: '12s', value: 12 },
+  { label: '16s', value: 16 },
+  { label: 'All', value: 0 },
+];
+
 export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelProps) {
   const { state } = useApp();
   const chartRef = useRef<uPlot | null>(null);
@@ -142,6 +156,12 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
 
   const [analysisMode, setAnalysisMode] = useState<'window' | 'wiener'>('window');
   const [snr, setSnr] = useState<number>(100);
+  // 容忍滑桿（預設值 = flight-review-rs 行為）：激勵容忍 0~100、窗口檔位索引、取樣率下限 Hz
+  const [excitationTolerance, setExcitationTolerance] = useState<number>(0);
+  const [windowStepIdx, setWindowStepIdx] = useState<number>(0);
+  const [minSampleRateHz, setMinSampleRateHz] = useState<number>(50);
+  const windowDurationS = WIENER_WINDOW_STEPS[windowStepIdx].value;
+  const tolerancesRelaxed = excitationTolerance > 0 || windowStepIdx > 0 || minSampleRateHz < 50;
   const [wienerInfo, setWienerInfo] = useState<{
     windowCount: number;
     sampleRateHz: number;
@@ -422,7 +442,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
     const startUs = state.playback.startTimeUs;
     const endUs = state.playback.endTimeUs;
     const startLogUs = state.summary.startTimestampUs;
-    const cacheKey = `${activeLoop}:${activeAxis}:${startUs}:${endUs}:${analysisMode}:${snr}`;
+    const cacheKey = `${activeLoop}:${activeAxis}:${startUs}:${endUs}:${analysisMode}:${snr}:${excitationTolerance}:${windowDurationS}:${minSampleRateHz}`;
 
     // 檢查快取
     if (pidCacheRef.current.has(cacheKey)) {
@@ -532,7 +552,8 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
         axisConfig.actualField,
         startUs,
         endUs,
-        snr
+        snr,
+        { excitationTolerance, windowDurationS, minSampleRateHz }
       );
 
       const timestamps = result.timestamps;
@@ -703,7 +724,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
     } finally {
       setIsCalculating(false);
     }
-  }, [state.summary, activeLoop, activeAxis, state.playback.startTimeUs, state.playback.endTimeUs, currentTimeUs, drawStepChart, drawFftChart, pidSync, registerWheelZoom, analysisMode, snr]);
+  }, [state.summary, activeLoop, activeAxis, state.playback.startTimeUs, state.playback.endTimeUs, currentTimeUs, drawStepChart, drawFftChart, pidSync, registerWheelZoom, analysisMode, snr, excitationTolerance, windowDurationS, minSampleRateHz]);
 
   // 當選擇改變時，清理圖表
   useEffect(() => {
@@ -732,7 +753,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
         clearTimeout(autoCalcTimeoutRef.current);
       }
     };
-  }, [activeLoop, activeAxis, state.playback.startTimeUs, state.playback.endTimeUs, analysisMode, snr, handleCalculatePID]);
+  }, [activeLoop, activeAxis, state.playback.startTimeUs, state.playback.endTimeUs, analysisMode, snr, excitationTolerance, windowDurationS, minSampleRateHz, handleCalculatePID]);
 
   // 當播放時間線更新時重繪
   useEffect(() => {
@@ -847,6 +868,63 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
                   />
                 </div>
               )}
+              {analysisMode === 'wiener' && (
+                <div className={styles.snrSliderContainer}>
+                  <span
+                    className={styles.sliderLabel}
+                    title="激勵容忍 0~100（預設 0 = flight-review-rs 嚴格篩選）；越大越放寬激勵/非因果/收斂門檻，合格窗口變多但曲線可信度下降"
+                  >
+                    Exc: {excitationTolerance}
+                  </span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="5"
+                    value={excitationTolerance}
+                    onChange={(e) => setExcitationTolerance(parseInt(e.target.value))}
+                    className={styles.snrSlider}
+                  />
+                </div>
+              )}
+              {analysisMode === 'wiener' && (
+                <div className={styles.snrSliderContainer}>
+                  <span
+                    className={styles.sliderLabel}
+                    title="分析窗口長度（預設 1s，步進為窗口一半）；窗口越大越容易通過篩選，但平片段稀釋越明顯；All = 整段單一窗口、不篩選（舊整段式 fallback）"
+                  >
+                    Win: {WIENER_WINDOW_STEPS[windowStepIdx].label}
+                  </span>
+                  <input
+                    type="range"
+                    min="0"
+                    max={WIENER_WINDOW_STEPS.length - 1}
+                    step="1"
+                    value={windowStepIdx}
+                    onChange={(e) => setWindowStepIdx(parseInt(e.target.value))}
+                    className={styles.snrSlider}
+                  />
+                </div>
+              )}
+              {analysisMode === 'wiener' && (
+                <div className={styles.snrSliderContainer}>
+                  <span
+                    className={styles.sliderLabel}
+                    title="取樣率下限（預設 50 Hz = flight-review-rs）；可下調至 5 Hz 供姿態/位置等低取樣率迴路通用分析，下限越低時間解析度越粗，建議同時加大 Win 窗口"
+                  >
+                    Min: {minSampleRateHz}Hz
+                  </span>
+                  <input
+                    type="range"
+                    min="5"
+                    max="50"
+                    step="1"
+                    value={minSampleRateHz}
+                    onChange={(e) => setMinSampleRateHz(parseInt(e.target.value))}
+                    className={styles.snrSlider}
+                  />
+                </div>
+              )}
             </div>
           </div>
 
@@ -880,9 +958,14 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
                     ? (state.language === 'en' ? 'Estimated Step Response (Wiener Deconvolution)' : '估算之階躍響應 (維納反褶積法)')
                     : (state.language === 'en' ? 'Normalized Step Response Envelope' : '正規化階躍響應包絡圖')}
                 </div>
-                {analysisMode === 'wiener' && wienerInfo && wienerInfo.windowCount > 0 && (
-                  <div style={{ fontSize: '11px', color: '#38bdf8', padding: '4px 8px' }}>
-                    {`flight-review-rs port · ${wienerInfo.windowCount} qualified windows · ${wienerInfo.sampleRateHz.toFixed(0)} Hz`}
+                {analysisMode === 'wiener' && wienerInfo && (wienerInfo.windowCount > 0 || tolerancesRelaxed) && (
+                  <div style={{ fontSize: '11px', color: tolerancesRelaxed ? '#fbbf24' : '#38bdf8', padding: '4px 8px' }}>
+                    {wienerInfo.windowCount > 0
+                      ? `flight-review-rs port · ${wienerInfo.windowCount} qualified windows · ${wienerInfo.sampleRateHz.toFixed(0)} Hz`
+                      : 'flight-review-rs port · no qualified windows'}
+                    {tolerancesRelaxed
+                      ? ` · ⚠ relaxed tolerances (Exc ${excitationTolerance}, Win ${WIENER_WINDOW_STEPS[windowStepIdx].label}, Min ${minSampleRateHz}Hz; defaults Exc 0, Win 1s, Min 50Hz)`
+                      : ''}
                   </div>
                 )}
                 <div className={styles.chartWrapper}>
