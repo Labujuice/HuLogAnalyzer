@@ -167,6 +167,14 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
     sampleRateHz: number;
     unavailableReason: string | null;
   } | null>(null);
+  const [stepChartSummary, setStepChartSummary] = useState<{
+    peak: number;
+    settling: number;
+    durationS: number;
+    yMin: number;
+    yMax: number;
+    exceededDefaultRange: boolean;
+  } | null>(null);
   const [fftData, setFftData] = useState<{
     frequencies: Float64Array;
     setpointAmplitudes: Float32Array;
@@ -220,6 +228,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
     setMetrics(null);
     setFftData(null);
     setWienerInfo(null);
+    setStepChartSummary(null);
   }, [activeLoop]);
 
   const checkTopicsExist = useCallback((loop: LoopType) => {
@@ -337,51 +346,80 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
   }, []);
 
   // 繪製 Step Response
-  const drawStepChart = useCallback((steps: { t: number[]; y: number[] }[], axisLabel: string) => {
+  const drawStepChart = useCallback((steps: { t: number[]; y: number[] }[], axisLabel: string, requestedDurationS?: number) => {
     if (!stepContainerRef.current) return;
     stepChartRef.current?.destroy();
     stepChartRef.current = null;
 
-    const windowSec = activeLoop === 'position' || activeLoop === 'velocity' ? 1.5 : 0.8;
-    const numPoints = 50;
-    
+    // X 軸跟隨實際響應長度：Wiener（含 All 整段模式）響應固定 0.5s，
+    // 時域窗口法則為 0.8s（rate/attitude）或 1.5s（velocity/position）。
+    // 不再把 0.5s 的 Wiener 資料平直延伸到 0.8s 誤導判讀。
+    const actualMaxT = steps.reduce((max, step) => Math.max(max, step.t[step.t.length - 1] ?? 0), 0);
+    const fallbackDurationS = activeLoop === 'position' || activeLoop === 'velocity' ? 1.5 : 0.8;
+    const durationS = requestedDurationS
+      ?? ([0.5, 0.8, 1.5].find(candidate => actualMaxT <= candidate + 1e-9) ?? Math.max(actualMaxT, fallbackDurationS));
+    const numPoints = 101;
+
     const stdTimeline = new Float64Array(numPoints);
     for (let i = 0; i < numPoints; i++) {
-      stdTimeline[i] = (i / (numPoints - 1)) * windowSec;
+      stdTimeline[i] = (i / (numPoints - 1)) * durationS;
     }
 
     const targetLine = new Float32Array(numPoints).fill(1.0);
-    const alignedSteps = steps.map(s => {
-      return interpolateSeries(new Float64Array(s.t), new Float32Array(s.y), stdTimeline);
-    });
+    const alignedSteps = steps.map(step =>
+      interpolateSeries(new Float64Array(step.t), new Float32Array(step.y), stdTimeline)
+    );
 
     const avgLine = new Float32Array(numPoints);
     for (let i = 0; i < numPoints; i++) {
       let sum = 0;
-      alignedSteps.forEach(step => {
-        sum += step[i] || 0;
-      });
+      alignedSteps.forEach(step => { sum += step[i] || 0; });
       avgLine[i] = steps.length > 0 ? sum / steps.length : 0;
     }
 
-    const uPlotData: uPlot.AlignedData = [stdTimeline, targetLine, avgLine, ...alignedSteps] as uPlot.AlignedData;
+    // Peak / settling（尾段 20% 平均）直接標在圖表上方；曲線超出預設
+    // Y 範圍 [-0.2, 1.8] 時自動擴軸並警告，不讓曲線默默消失在圖外。
+    let peak = -Infinity;
+    let trough = Infinity;
+    if (steps.length > 0) {
+      avgLine.forEach(value => {
+        if (Number.isFinite(value)) {
+          peak = Math.max(peak, value);
+          trough = Math.min(trough, value);
+        }
+      });
+    }
+    const tailStart = Math.floor(numPoints * 0.8);
+    const tail = Array.from(avgLine.slice(tailStart)).filter(Number.isFinite);
+    const settling = tail.length > 0 ? tail.reduce((sum, value) => sum + value, 0) / tail.length : NaN;
+    const exceededDefaultRange = steps.length > 0 && (peak > 1.8 || trough < -0.2);
+    const yMax = peak > 1.8 ? Math.ceil((peak + Math.max(0.2, peak * 0.1)) * 2) / 2 : 1.8;
+    const yMin = trough < -0.2 ? Math.floor((trough - Math.max(0.2, Math.abs(trough) * 0.1)) * 2) / 2 : -0.2;
+    setStepChartSummary(steps.length > 0 && Number.isFinite(peak)
+      ? { peak, settling, durationS, yMin, yMax, exceededDefaultRange }
+      : null);
+
+    // unavailable 時不畫貼 0 的平線假裝有曲線，只保留 target 參考線。
+    const uPlotData: uPlot.AlignedData = (steps.length > 0
+      ? [stdTimeline, targetLine, avgLine, ...alignedSteps]
+      : [stdTimeline, targetLine]) as uPlot.AlignedData;
     const rect = stepContainerRef.current.getBoundingClientRect();
 
     const seriesOpts = [
       { label: 'Time (s)' },
       {
-        label: 'Target Setpoint (1.0)',
+        label: 'Target (1.0)',
         stroke: '#ef4444',
         width: 1.5,
         dash: [4, 4],
         points: { show: false }
       },
-      {
-        label: 'Average Step Response',
+      ...(steps.length > 0 ? [{
+        label: 'Step Response',
         stroke: '#38bdf8',
         width: 2.5,
         points: { show: false }
-      },
+      }] : []),
       ...steps.map((_, idx) => ({
         label: `Step ${idx + 1}`,
         stroke: 'rgba(100, 116, 139, 0.25)',
@@ -394,8 +432,8 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
       width: Math.max(100, Math.floor(rect.width)),
       height: Math.max(100, Math.floor(rect.height)),
       scales: {
-        x: { time: false },
-        y: { min: -0.2, max: 1.8 }
+        x: { time: false, min: 0, max: durationS },
+        y: { min: yMin, max: yMax }
       },
       axes: [
         {
@@ -417,7 +455,6 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
     };
 
     const plot = new uPlot(opts, uPlotData, stepContainerRef.current);
-    // 註冊滾輪縮放（在階躍時間軸縮放）
     plot.over.addEventListener('wheel', (ev) => {
       ev.preventDefault();
       const minX = plot.scales.x.min!;
@@ -425,7 +462,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
       const range = maxX - minX;
       const zoomFactor = ev.deltaY < 0 ? 0.85 : 1.15;
       const newRange = range * zoomFactor;
-      plot.setScale('x', { min: 0, max: Math.min(windowSec, newRange) });
+      plot.setScale('x', { min: 0, max: Math.min(durationS, newRange) });
     });
 
     stepChartRef.current = plot;
@@ -500,6 +537,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
             { label: `Setpoint`, stroke: '#10b981', width: 1.5, dash: [4, 4], points: { show: false } },
             { label: `Feedback`, stroke: '#ef4444', width: 1.5, points: { show: false } }
           ],
+          legend: { show: false },
           cursor: {
             sync: {
               key: pidSync.key
@@ -530,7 +568,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
         chartRef.current = plot;
       }
 
-      drawStepChart(cached.stepResponses, axisConfig.label);
+      drawStepChart(cached.stepResponses, axisConfig.label, analysisMode === 'wiener' ? 0.5 : undefined);
       if (cached.fftFrequencies && cached.fftSetpointAmplitudes && cached.fftActualAmplitudes) {
         drawFftChart(cached.fftFrequencies, cached.fftSetpointAmplitudes, cached.fftActualAmplitudes);
       }
@@ -681,6 +719,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
               points: { show: false }
             }
           ],
+          legend: { show: false },
           cursor: {
             sync: {
               key: pidSync.key
@@ -714,7 +753,7 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
         chartRef.current = plot;
       }
 
-      drawStepChart(stepResponses, axisConfig.label);
+      drawStepChart(stepResponses, axisConfig.label, analysisMode === 'wiener' ? 0.5 : undefined);
       if (result.fftFrequencies && result.fftSetpointAmplitudes && result.fftActualAmplitudes) {
         drawFftChart(result.fftFrequencies, result.fftSetpointAmplitudes, result.fftActualAmplitudes);
       }
@@ -939,7 +978,11 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
               {/* 1. 原始數據對齊 */}
               <div className={styles.chartBlock}>
                 <div className={styles.chartBlockHeader}>
-                  📈 {state.language === 'en' ? 'Time-Domain Alignment (Setpoint vs Actual)' : '時域對齊比較圖 (期望值 vs 實測值)'}
+                  <span>📈 {state.language === 'en' ? 'Time-Domain Alignment (Setpoint vs Actual)' : '時域對齊比較圖 (期望值 vs 實測值)'}</span>
+                  <span className={styles.staticLegend} aria-label="Time-domain legend">
+                    <span className={styles.legendItem}><span className={`${styles.legendLine} ${styles.legendSetpoint}`} />Setpoint</span>
+                    <span className={styles.legendItem}><span className={`${styles.legendLine} ${styles.legendFeedback}`} />Feedback</span>
+                  </span>
                 </div>
                 <div className={styles.chartWrapper}>
                   {isCalculating && (
@@ -954,10 +997,27 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
               {/* 2. 階躍響應 */}
               <div className={styles.chartBlock}>
                 <div className={styles.chartBlockHeader}>
-                  🎯 {analysisMode === 'wiener'
+                  <span>🎯 {analysisMode === 'wiener'
                     ? (state.language === 'en' ? 'Estimated Step Response (Wiener Deconvolution)' : '估算之階躍響應 (維納反褶積法)')
-                    : (state.language === 'en' ? 'Normalized Step Response Envelope' : '正規化階躍響應包絡圖')}
+                    : (state.language === 'en' ? 'Normalized Step Response Envelope' : '正規化階躍響應包絡圖')}</span>
+                  <span className={styles.staticLegend} aria-label="Step response legend">
+                    <span className={styles.legendItem}><span className={`${styles.legendLine} ${styles.legendStep}`} />{analysisMode === 'wiener' ? 'Step Response' : 'Average Step Response'}</span>
+                    <span className={styles.legendItem}><span className={`${styles.legendLine} ${styles.legendTarget}`} />Target (1.0)</span>
+                    {analysisMode === 'window' && (
+                      <span className={styles.legendItem}><span className={`${styles.legendLine} ${styles.legendIndividual}`} />Individual Steps</span>
+                    )}
+                  </span>
                 </div>
+                {stepChartSummary && (
+                  <div
+                    className={stepChartSummary.exceededDefaultRange ? styles.stepRangeWarning : styles.stepSummary}
+                    role={stepChartSummary.exceededDefaultRange ? 'alert' : undefined}
+                  >
+                    {stepChartSummary.exceededDefaultRange
+                      ? `⚠ Curve exceeded default chart range [-0.2, 1.8]; Y axis expanded to [${stepChartSummary.yMin.toFixed(1)}, ${stepChartSummary.yMax.toFixed(1)}]. Peak ${stepChartSummary.peak.toFixed(3)} · Settling ${stepChartSummary.settling.toFixed(3)} — treat this estimate with caution.`
+                      : `Peak ${stepChartSummary.peak.toFixed(3)} · Settling ${stepChartSummary.settling.toFixed(3)}`}
+                  </div>
+                )}
                 {analysisMode === 'wiener' && wienerInfo && (wienerInfo.windowCount > 0 || tolerancesRelaxed) && (
                   <div style={{ fontSize: '11px', color: tolerancesRelaxed ? '#fbbf24' : '#38bdf8', padding: '4px 8px' }}>
                     {wienerInfo.windowCount > 0
@@ -975,8 +1035,8 @@ export function PidResponsePanel({ panelId, currentTimeUs }: PidResponsePanelPro
                     </div>
                   )}
                   {metrics && !metrics.hasSteps && (
-                    <div className={styles.chartOverlay} style={{ backgroundColor: 'rgba(9, 13, 22, 0.75)' }}>
-                      <div style={{ color: '#64748b', fontSize: '12px', fontStyle: 'italic' }}>
+                    <div className={`${styles.chartOverlay} ${styles.unavailableOverlay}`}>
+                      <div className={styles.unavailableText}>
                         {analysisMode === 'wiener' && wienerInfo?.unavailableReason
                           ? wienerInfo.unavailableReason
                           : state.language === 'en' ? 'No clear step inputs detected in this range' : '在此時間區間內未偵測到顯著的階躍指令'}

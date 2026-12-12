@@ -4,6 +4,28 @@ This file is used to document and manage update items prior to every Merge Reque
 
 ---
 
+
+## [Branch: 1212_step_chart_readability] Step-Response Chart Readability Fixes (Cut from main branch `2634d32`)
+* **Date**: 2026-12-12
+* **Status**: Pending Merge (Bump version to `0.2.6`)
+* **Changelog Details**:
+  * **🎯 Four step-response chart readability fixes** (Wiener math, defaults, and tolerance-slider behavior unchanged):
+    * **Unavailable text no longer clipped**: the reason is centered, width-limited, wrapped, and padded so the full text is readable; when unavailable, no flat zero line is drawn pretending to be a curve — only the target reference line remains.
+    * **Off-chart curves warn and expand the axis**: Peak and Settling (mean of the last 20% tail) are always shown above the chart; when the curve exceeds the default Y range `[-0.2, 1.8]`, the Y axis auto-expands and an amber warning shows the expanded range, Peak, Settling, and a credibility caution instead of letting the curve silently disappear above the chart.
+    * **Static legends without hover**: the time-domain chart always labels Setpoint / Feedback, and the step chart always labels Step Response / Average Step Response and Target (1.0) (plus Individual Steps in Time Window mode); the blank uPlot legend showing `--` without hover is removed.
+    * **X axis follows actual response duration**: Wiener response (including All whole-segment mode) is 0.5s, so the axis is 0-0.5s instead of flat-extending data to 0.8s; Time Window mode keeps its actual window duration (0.8s rate/attitude, 1.5s velocity/position).
+  * **🔢 Comprehensive version update to `0.2.6`**:
+    * `package.json`: `0.2.5` → `0.2.6`.
+    * `package-lock.json`: both root entries (top-level and `packages[""]`) `0.2.5` → `0.2.6`; no dependency upgraded.
+    * `src/components/LandingPage.tsx` / `src/components/TopBar.tsx`: UI strings `v1.3.5_20261212` → `v1.3.6_20261212` (both together per README §4).
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`: this section on top, old version history kept.
+    * `dist/`: rebuilt with `npm run build` and deployed into this branch (relative paths, opens offline by double-clicking); stale hashed assets deleted.
+  * **🧪 Verification**:
+    * `npm run test:wiener` printed 22 PASS lines, all passing; `npm run build` passed (83 modules).
+    * Real web screenshots (Rate Loop, Wiener ID, SNR=100, default tolerances): `05331af8` roll 14 windows, Peak 1.032, Settling 1.024, X axis 0-0.5s, static legends visible; `3289aa9b` roll 4 windows, Peak 2.367, Settling 2.317, amber off-range warning with Y axis expanded to `[-0.2, 3.0]` and the full curve visible; `d28bc3e5` roll 0/982 unavailable reason fully readable, centered and wrapped, with no flat zero line.
+
+---
+
 ## [Branch: 1212_wiener_tolerance_sliders] Wiener Tolerance Sliders (Excitation / Window / Sample Rate) + Comprehensive Version Update (Cut from main branch `8f7dcbf`)
 * **Date**: 2026-12-12
 * **Status**: Pending Merge (Bump version to `0.2.5`)
