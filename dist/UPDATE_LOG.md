@@ -4,6 +4,28 @@
 
 ---
 
+
+## [Branch: 1212_step_chart_readability] Step Response 圖表判讀性修正（基於 main 分支 `2634d32` 切出）
+* **日期**：2026-12-12
+* **更新狀態**：準備合併 (Bump version to `0.2.6`)
+* **更新項目明細**：
+  * **🎯 修正 4 處 step response 圖表判讀性瑕疵**（不更動 Wiener 數學、預設值與容忍滑桿行為）：
+    * **unavailable 文字不再被裁**：原因文字改為置中、限寬、自動換行並保留內距，完整原因可讀；unavailable 時不再畫貼 0 的平線假裝有曲線，只保留 target 參考線。
+    * **曲線超出圖表範圍會警告並擴軸**：圖表上方固定顯示 Peak 與 Settling（尾段 20% 平均）；超出預設 Y 範圍 `[-0.2, 1.8]` 時自動擴大 Y 軸，並以黃字警告標示擴軸後範圍、Peak、Settling 與可信度提醒，不再讓曲線默默消失在圖表上緣外。
+    * **靜態 legend 不需 hover**：時域圖固定標示 Setpoint / Feedback，step 圖固定標示 Step Response / Average Step Response、Target (1.0)（時域窗口法另標 Individual Steps）；移除 uPlot 無 hover 時顯示 `--` 的空白 legend。
+    * **X 軸跟隨實際響應長度**：Wiener（含 All 整段模式）響應為 0.5s，X 軸改為 0–0.5s，不再把資料平直延伸到 0.8s；時域窗口法維持實際窗口長度（rate/attitude 0.8s、velocity/position 1.5s）。
+  * **🔢 全面版號更新至 `0.2.6`**：
+    * `package.json`：`0.2.5` → `0.2.6`。
+    * `package-lock.json`：頂層與 `packages[""]` 兩處 `0.2.5` → `0.2.6`；未升級任何依賴。
+    * `src/components/LandingPage.tsx` / `src/components/TopBar.tsx`：UI 字串 `v1.3.5_20261212` → `v1.3.6_20261212`（依 README §4 兩處同步）。
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`：本節置頂，舊版號歷史保留不動。
+    * `dist/`：`npm run build` 重新編譯並部署進本分支（相對路徑，可離線雙擊開啟），舊 hashed 資產刪除。
+  * **🧪 驗證**：
+    * `npm run test:wiener` 實際輸出 22 條 PASS 全數通過；`npm run build` 通過（83 modules）。
+    * 真實網頁截圖（Rate Loop、Wiener ID、SNR=100、預設容忍）：`05331af8` roll 14 窗口、Peak 1.032、Settling 1.024，X 軸 0–0.5s，靜態 legend 可見；`3289aa9b` roll 4 窗口、Peak 2.367、Settling 2.317，黃字警告超界且 Y 軸擴至 `[-0.2, 3.0]`，曲線完整可見；`d28bc3e5` roll 0/982 unavailable 原因全文置中換行可讀，無貼 0 平線。
+
+---
+
 ## [Branch: 1212_wiener_tolerance_sliders] Wiener 容忍滑桿（激勵 / 窗口 / 取樣率）＋全面版號更新（基於 main 分支 `8f7dcbf` 切出）
 * **日期**：2026-12-12
 * **更新狀態**：準備合併 (Bump version to `0.2.5`)

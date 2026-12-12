@@ -125,10 +125,77 @@
 }
 
 .chartBlockHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   font-size: 11px;
   font-weight: 500;
   color: #64748b;
   margin-bottom: 4px;
+}
+
+.staticLegend {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.legendLine {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2px solid currentColor;
+}
+
+.legendSetpoint { color: #10b981; border-top-style: dashed; }
+.legendFeedback { color: #ef4444; }
+.legendStep { color: #38bdf8; border-top-width: 3px; }
+.legendTarget { color: #ef4444; border-top-style: dashed; }
+.legendIndividual { color: rgba(148, 163, 184, 0.55); }
+
+.stepSummary,
+.stepRangeWarning {
+  padding: 3px 8px 5px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.stepSummary { color: #7dd3fc; }
+
+.stepRangeWarning {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.unavailableOverlay {
+  box-sizing: border-box;
+  padding: 18px 28px;
+  background-color: rgba(9, 13, 22, 0.82);
+}
+
+.unavailableText {
+  box-sizing: border-box;
+  max-width: min(760px, 100%);
+  color: #94a3b8;
+  font-size: 12px;
+  font-style: italic;
+  line-height: 1.65;
+  text-align: center;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .chartWrapper {
