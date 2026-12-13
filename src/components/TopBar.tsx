@@ -78,7 +78,7 @@ export function TopBar() {
             className={styles.link}
             title={language === 'zh' ? '更新日誌' : 'Changelog'}
           >
-            v1.3.5_20261212
+            v1.3.6_20261212
           </a>
           <span className={styles.divider}>|</span>
         </div>
