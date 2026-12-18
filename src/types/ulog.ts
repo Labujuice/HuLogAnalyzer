@@ -2,6 +2,11 @@
 // ULog 核心型別定義
 // ============================================================
 
+import type { VehicleIdentity } from './flightMode';
+
+export { NAV_STATE_MAP } from './flightMode';
+export type { VehicleIdentity, VehicleKind, VtolPhase } from './flightMode';
+
 /** ULog 欄位基本型別 */
 export type ULogFieldType =
   | 'int8_t' | 'uint8_t'
@@ -76,6 +81,8 @@ export interface ULogSummary {
     fieldTypes: Record<string, ULogFieldType>;
   }[];
   messages: ULogMessage[];
+  /** 由 vehicle_status / 參數自動識別的機種（見 flightMode.ts） */
+  vehicle: VehicleIdentity;
   durationUs: number;
   startTimestampUs: number;
   endTimestampUs: number;
@@ -191,34 +198,6 @@ export interface AppState {
 // ============================================================
 // PX4 狀態解碼表
 // ============================================================
-
-export const NAV_STATE_MAP: Record<number, string> = {
-  0: 'MANUAL',
-  1: 'ALTCTL',
-  2: 'POSCTL',
-  3: 'AUTO_MISSION',
-  4: 'AUTO_LOITER',
-  5: 'AUTO_RTL',
-  6: 'ACRO',
-  7: 'OFFBOARD',
-  8: 'STAB',
-  9: 'AUTO_TAKEOFF',
-  10: 'AUTO_LAND',
-  11: 'AUTO_FOLLOW_TARGET',
-  12: 'AUTO_PRECLAND',
-  13: 'ORBIT',
-  14: 'AUTO_VTOL_TAKEOFF',
-  17: 'TERMINATION',
-  18: 'AUTO_LAND_ENGINE_FAILURE',
-  23: 'EXTERNAL1',
-  24: 'EXTERNAL2',
-  25: 'EXTERNAL3',
-  26: 'EXTERNAL4',
-  27: 'EXTERNAL5',
-  28: 'EXTERNAL6',
-  29: 'AUTO_RTL_SWARM',
-  30: 'AUTO_FOLLOW_SWARM',
-};
 
 export const ARMING_STATE_MAP: Record<number, string> = {
   0: 'INIT',

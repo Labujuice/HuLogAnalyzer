@@ -1,12 +1,13 @@
 {
   "name": "px4-ulog-analyzer",
   "private": true,
-  "version": "0.2.6",
+  "version": "0.2.7",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "test:wiener": "rm -rf .tmp-wiener-test && npx tsc src/parser/__tests__/wienerStepResponse.test.ts --module commonjs --moduleResolution node --target es2022 --outDir .tmp-wiener-test --skipLibCheck && printf '{\"type\":\"commonjs\"}' > .tmp-wiener-test/package.json && node .tmp-wiener-test/__tests__/wienerStepResponse.test.js; status=$?; rm -rf .tmp-wiener-test; exit $status",
+    "test:flight-mode": "rm -rf .tmp-flight-mode-test && npx tsc src/parser/__tests__/flightMode.test.ts --module commonjs --moduleResolution node --target es2022 --outDir .tmp-flight-mode-test --skipLibCheck && printf '{\"type\":\"commonjs\"}' > .tmp-flight-mode-test/package.json && node .tmp-flight-mode-test/parser/__tests__/flightMode.test.js; status=$?; rm -rf .tmp-flight-mode-test; exit $status",
     "lint": "eslint .",
     "preview": "vite preview",
     "serve:all": "vite --host 0.0.0.0 --port 5173 & vite preview --host 0.0.0.0 --port 4173",

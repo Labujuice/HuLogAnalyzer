@@ -300,12 +300,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     fields: string[]
   ) => {
     const key = `${topicName}:${multiId}`;
-    if (state.topicCache[key]) return; // 已快取
+    const cached = state.topicCache[key];
+    // 已快取且所需欄位齊全才跳過；欄位不足時補抓並合併，避免先載入
+    // 子集欄位的面板讓後來需要其他欄位（如機種識別）的面板拿不到資料
+    if (cached && fields.every((f) => f in cached.fields)) return;
 
     try {
       const bridge = getWorkerBridge();
       const data = await bridge.getTopicData(topicName, multiId, fields);
-      dispatch({ type: 'TOPIC_DATA_LOADED', key, data });
+      const merged = cached
+        ? { ...data, fields: { ...cached.fields, ...data.fields } }
+        : data;
+      dispatch({ type: 'TOPIC_DATA_LOADED', key, data: merged });
     } catch (err) {
       console.error(`載入 Topic 數據失敗 (${topicName}):`, err);
     }

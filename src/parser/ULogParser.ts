@@ -12,6 +12,7 @@ import type {
   ULogSubscription, ULogMessage, ULogLevel,
   ULogMetadata, ULogSummary, ULogTopicData,
 } from '../types/ulog';
+import { detectVehicleIdentity } from '../types/flightMode';
 
 // ─── Magic Bytes ──────────────────────────────────────────────────────────────
 const ULOG_MAGIC = new Uint8Array([0x55, 0x4C, 0x6F, 0x67, 0x01, 0x12, 0x35]);
@@ -668,6 +669,22 @@ export class ULogParser {
       }
     }
 
+    // 自動識別機種：vehicle_status 欄位優先，參數 fallback（見 flightMode.ts）
+    const statusRaw = ['vehicle_status:0', 'vehicle_status_v1:0', 'vehicle_status_v2:0']
+      .map((k) => this.rawTopicData.get(k))
+      .find((r) => r && r.writeIndex > 0);
+    const statusField = (name: string) => {
+      const f = statusRaw?.fields[name];
+      return f ? f.subarray(0, statusRaw!.writeIndex) : null;
+    };
+    const vehicle = detectVehicleIdentity({
+      isVtol: statusField('is_vtol'),
+      isVtolTailsitter: statusField('is_vtol_tailsitter'),
+      vehicleType: statusField('vehicle_type'),
+      systemType: statusField('system_type'),
+      parameters: this.parameters,
+    });
+
     return {
       metadata: {
         systemName: this.metadata.systemName ?? 'PX4',
@@ -679,6 +696,7 @@ export class ULogParser {
       },
       topics: topics.sort((a, b) => a.name.localeCompare(b.name)),
       messages: this.messages,
+      vehicle,
       durationUs: endTs - startTs,
       startTimestampUs: startTs,
       endTimestampUs: endTs,

@@ -200,7 +200,7 @@ export function LandingPage() {
             className={styles.footerLink}
             title={language === 'zh' ? '查看更新日誌' : 'View Update Log'}
           >
-            v1.3.6_20261212
+            v1.3.7_20261218
           </a>
         </footer>
       </div>
