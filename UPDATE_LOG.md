@@ -4,6 +4,28 @@
 
 ---
 
+## [Branch: 1218_flight_mode_vehicle_id] 飛行模式編碼修正＋機種自動識別（基於 main 分支 `8a953fb` 切出）
+* **日期**：2026-12-18
+* **更新狀態**：準備合併 (Bump version to `0.2.7`)
+* **更新項目明細**：
+  * **🐛 修正 flight mode 全部錯位**：舊 `NAV_STATE_MAP` 把模式名依序編號，與 PX4 `vehicle_status.nav_state`（`NAVIGATION_STATE_*`）實際編碼不符——14 OFFBOARD 顯示成 AUTO_VTOL_TAKEOFF、18 AUTO_LAND 變成 AUTO_LAND_ENGINE_FAILURE、12 DESCEND 變成 AUTO_PRECLAND、15 STAB 缺失顯示 MODE_15。改用正確編碼（0 MANUAL … 14 OFFBOARD、15 STAB、16 RATTITUDE（舊版）、17 AUTO_TAKEOFF、18 AUTO_LAND、22 AUTO_VTOL_TAKEOFF、23–30 EXTERNAL1–8），模式顏色表同步重排。PX4 三種機型共用同一套編碼，差別在可用模式與使用者名稱。
+  * **🛩️ 機種自動識別**：parser 在 summary 階段由 `vehicle_status.is_vtol` → `vehicle_type`（1/2 切換即 VTOL）→ `system_type` (MAV_TYPE) → `CA_AIRFRAME` / `MAV_TYPE` 參數依序識別 Multicopter / Fixed-wing / VTOL / Rover，全部缺失顯示 Unknown 不猜測（實測 SITL log 有 `vehicle_type=0`，fallback 鏈不可省）。StatusModePanel HUD 新增機種卡（含 VTOL 當下 MC/FW/轉換階段與識別依據），Sidebar 日誌資訊新增機種列。
+  * **🏷️ 依機種顯示正確模式名**：0 MANUAL 在多旋翼（含 VTOL MC 階段）顯示 Manual / Stabilized、定翼（含 VTOL FW 階段）顯示 Manual；定翼 POSCTL 顯示 Position / Cruise。切換紀錄顯示完整標籤（如 `Offboard (OFFBOARD · 14)`），VTOL 階段變化即使 nav_state 不變也切一段紀錄。
+  * **🔧 附帶修正 topic 快取欄位不足**：`requestTopicData` 原本只要 topic 已快取就跳過，先載入子集欄位的面板會讓後來需要其他欄位的面板拿不到資料；改為欄位不足時補抓並合併。
+  * **🔢 全面版號更新至 `0.2.7`**：
+    * `package.json`：`0.2.6` → `0.2.7`，新增 `test:flight-mode` script。
+    * `package-lock.json`：頂層與 `packages[""]` 兩處 `0.2.6` → `0.2.7`；未升級任何依賴。
+    * `src/components/LandingPage.tsx` / `src/components/TopBar.tsx`：UI 字串 `v1.3.6_20261212` → `v1.3.7_20261218`（依 README §4 兩處同步）。
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`：本節置頂，舊版號歷史保留不動。
+    * `dist/`：`npm run build` 重新編譯並部署進本分支（相對路徑，可離線雙擊開啟），舊 hashed 資產刪除。
+  * **🧪 驗證**：
+    * 新增 `npm run test:flight-mode`：5 條 PASS（正確編碼、依機種名稱、vehicle_status 識別、參數 fallback、VTOL 階段）。
+    * `npm run test:wiener` 實際輸出 22 條 PASS 全數通過；`npm run build` 通過（84 modules）。
+    * 6 筆真實 log regression：定翼 2 筆識別 fixed_wing（15 正確顯示 Stabilized），多旋翼 4 筆識別 multicopter（14 Offboard、18 Land、12 Descend 皆正確；SITL 那筆靠 system_type fallback）。
+    * 未驗證：手邊無 VTOL 真實 log，階段切換僅合成單元測試覆蓋；HUD 版面未截圖驗證，請以手機預覽連結確認。
+
+---
+
 
 ## [Branch: 1212_step_chart_readability] Step Response 圖表判讀性修正（基於 main 分支 `2634d32` 切出）
 * **日期**：2026-12-12
