@@ -2,7 +2,17 @@ import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
 import { useApp } from '../store/appStore';
-import { NAV_STATE_MAP, ARMING_STATE_MAP } from '../types/ulog';
+import { ARMING_STATE_MAP } from '../types/ulog';
+import {
+  detectVehicleIdentity,
+  navStateDisplayName,
+  navStateFullLabel,
+  vehicleKindLabel,
+  vtolPhaseAt,
+  vtolPhaseLabel,
+  type VehicleKind,
+  type VtolPhase,
+} from '../types/flightMode';
 import styles from './StatusModePanel.module.css';
 
 interface StatusModePanelProps {
@@ -20,16 +30,20 @@ interface ModeTransition {
   color: string;
 }
 
+// key 為 PX4 nav_state 實際編碼（見 types/flightMode.ts）
 const MODE_COLORS: Record<number, string> = {
   0: 'rgba(148, 163, 184, 0.15)', // MANUAL
   1: 'rgba(56, 189, 248, 0.15)',  // ALTCTL
   2: 'rgba(16, 185, 129, 0.15)',  // POSCTL
   3: 'rgba(167, 139, 250, 0.15)', // AUTO_MISSION
-  4: 'rgba(251, 146, 60, 0.15)',  // AUTO_LOITER
-  5: 'rgba(239, 68, 68, 0.15)',   // AUTO_RTL
-  8: 'rgba(245, 158, 11, 0.15)',  // STAB
-  9: 'rgba(20, 184, 166, 0.15)',  // AUTO_TAKEOFF
-  10: 'rgba(217, 70, 239, 0.15)', // AUTO_LAND
+  4: 'rgba(251, 146, 60, 0.15)',  // AUTO_LOITER (Hold)
+  5: 'rgba(239, 68, 68, 0.15)',   // AUTO_RTL (Return)
+  10: 'rgba(244, 114, 182, 0.15)', // ACRO
+  14: 'rgba(96, 165, 250, 0.15)', // OFFBOARD
+  15: 'rgba(245, 158, 11, 0.15)', // STAB
+  17: 'rgba(20, 184, 166, 0.15)', // AUTO_TAKEOFF
+  18: 'rgba(217, 70, 239, 0.15)', // AUTO_LAND
+  22: 'rgba(45, 212, 191, 0.15)', // AUTO_VTOL_TAKEOFF
 };
 
 const MULTI_CHANNEL_COLORS = [
@@ -42,6 +56,15 @@ type StickTab = 'setpoint' | 'rc_channels' | 'input_rc';
 
 export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps) {
   const { state, requestTopicData } = useApp();
+
+  // 機種由 parser 在 summary 階段識別；舊 summary 無此欄位時以參數 fallback
+  const vehicle = state.summary?.vehicle
+    ?? detectVehicleIdentity({ parameters: state.summary?.metadata.parameters });
+  const vehicleKind: VehicleKind = vehicle.kind;
+  const statusTopicName = state.summary?.topics.find(
+    (t) => ['vehicle_status', 'vehicle_status_v1', 'vehicle_status_v2'].includes(t.name),
+  )?.name;
+  const statusCacheKey = statusTopicName ? `${statusTopicName}:0` : null;
   
   const stickContainerRef = useRef<HTMLDivElement>(null);
   const modeContainerRef = useRef<HTMLDivElement>(null);
@@ -60,6 +83,8 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
 
   const [transitions, setTransitions] = useState<ModeTransition[]>([]);
   const [currentModeStr, setCurrentModeStr] = useState<string>('UNKNOWN');
+  const [currentModeFull, setCurrentModeFull] = useState<string>('');
+  const [currentPhase, setCurrentPhase] = useState<VtolPhase>(null);
   const [currentArmStr, setCurrentArmStr] = useState<string>('DISARMED');
   
   const [hasFailsafe, setHasFailsafe] = useState<boolean>(false);
@@ -89,14 +114,20 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
       setActiveTab('input_rc');
     }
 
-    const statusTopic = topics.find(t => t.name === 'vehicle_status');
+    const statusTopic = topics.find(
+      t => ['vehicle_status', 'vehicle_status_v1', 'vehicle_status_v2'].includes(t.name),
+    );
     if (!statusTopic) return;
 
-    const statusFields = ['nav_state', 'arming_state', 'failsafe', 'rc_signal_lost']
-      .filter(f => statusTopic.fields.includes(f));
+    const statusFields = [
+      'nav_state', 'arming_state', 'failsafe', 'rc_signal_lost',
+      // 機種識別與 VTOL 階段（舊 log 可能缺部分欄位，filter 掉即可）
+      'vehicle_type', 'is_vtol', 'is_vtol_tailsitter',
+      'in_transition_mode', 'in_transition_to_fw', 'system_type',
+    ].filter(f => statusTopic.fields.includes(f));
 
     const needed: { name: string; fields: string[] }[] = [
-      { name: 'vehicle_status', fields: statusFields }
+      { name: statusTopic.name, fields: statusFields }
     ];
 
     if (spExist) {
@@ -115,7 +146,8 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
     let loaded = true;
     for (const n of needed) {
       const key = `${n.name}:0`;
-      if (!state.topicCache[key]) {
+      const cached = state.topicCache[key];
+      if (!cached || n.fields.some(f => !(f in cached.fields))) {
         requestTopicData(n.name, 0, n.fields);
         loaded = false;
       }
@@ -146,52 +178,61 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
     });
   }, [state.summary]);
 
-  // 2. 模式變更事件解析
+  // 2. 模式變更事件解析（VTOL 階段變化即使 nav_state 不變也切一段）
   const parseTransitions = useCallback(() => {
-    if (!state.summary || !isDataLoaded) return;
-    
-    const statusCache = state.topicCache['vehicle_status:0'];
+    if (!state.summary || !isDataLoaded || !statusCacheKey) return;
+
+    const statusCache = state.topicCache[statusCacheKey];
     if (!statusCache || statusCache.count === 0) return;
 
     const navStates = statusCache.fields['nav_state'];
     const timestamps = statusCache.timestamps;
     if (!navStates) return;
 
+    const vehicleTypes = statusCache.fields['vehicle_type'];
+    const inTransition = statusCache.fields['in_transition_mode'];
+    const inTransitionToFw = statusCache.fields['in_transition_to_fw'];
+    const phaseAt = (i: number): VtolPhase => vehicleKind === 'vtol'
+      ? vtolPhaseAt(vehicleTypes?.[i], inTransition?.[i], inTransitionToFw?.[i])
+      : null;
+    const segmentName = (mode: number, phase: VtolPhase): string => {
+      const full = navStateFullLabel(mode, vehicleKind, phase);
+      const phaseText = vtolPhaseLabel(phase, state.language);
+      return phaseText ? `${phaseText} · ${full}` : full;
+    };
+
     const list: ModeTransition[] = [];
     const n = statusCache.count;
     const startLogUs = state.summary.startTimestampUs;
 
     let currentMode = Number(navStates[0]);
+    let currentPhase = phaseAt(0);
     let modeStartUs = timestamps[0];
+
+    const pushSegment = (endUs: number) => {
+      list.push({
+        mode: currentMode,
+        modeName: segmentName(currentMode, currentPhase),
+        startUs: modeStartUs,
+        endUs,
+        startS: (modeStartUs - startLogUs) / 1e6,
+        endS: (endUs - startLogUs) / 1e6,
+        color: MODE_COLORS[currentMode] || 'rgba(148, 163, 184, 0.08)'
+      });
+    };
 
     for (let i = 1; i < n; i++) {
       const m = Number(navStates[i]);
-      if (m !== currentMode) {
-        const modeEndUs = timestamps[i];
-        list.push({
-          mode: currentMode,
-          modeName: NAV_STATE_MAP[currentMode] || `MODE_${currentMode}`,
-          startUs: modeStartUs,
-          endUs: modeEndUs,
-          startS: (modeStartUs - startLogUs) / 1e6,
-          endS: (modeEndUs - startLogUs) / 1e6,
-          color: MODE_COLORS[currentMode] || 'rgba(148, 163, 184, 0.08)'
-        });
+      const phase = phaseAt(i);
+      if (m !== currentMode || phase !== currentPhase) {
+        pushSegment(timestamps[i]);
         currentMode = m;
-        modeStartUs = modeEndUs;
+        currentPhase = phase;
+        modeStartUs = timestamps[i];
       }
     }
 
-    const lastUs = timestamps[n - 1];
-    list.push({
-      mode: currentMode,
-      modeName: NAV_STATE_MAP[currentMode] || `MODE_${currentMode}`,
-      startUs: modeStartUs,
-      endUs: lastUs,
-      startS: (modeStartUs - startLogUs) / 1e6,
-      endS: (lastUs - startLogUs) / 1e6,
-      color: MODE_COLORS[currentMode] || 'rgba(148, 163, 184, 0.08)'
-    });
+    pushSegment(timestamps[n - 1]);
 
     setTransitions(list);
 
@@ -221,7 +262,7 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
       }
     }
     setFailsafeLogs(fLogs);
-  }, [isDataLoaded, state.topicCache, state.summary, state.language]);
+  }, [isDataLoaded, state.topicCache, state.summary, state.language, statusCacheKey, vehicleKind]);
 
   useEffect(() => {
     parseTransitions();
@@ -229,8 +270,8 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
 
   // 3. 全局播放時間點同步
   useEffect(() => {
-    if (!state.summary || !isDataLoaded) return;
-    const statusCache = state.topicCache['vehicle_status:0'];
+    if (!state.summary || !isDataLoaded || !statusCacheKey) return;
+    const statusCache = state.topicCache[statusCacheKey];
     if (!statusCache) return;
 
     const nav = statusCache.fields['nav_state'];
@@ -243,11 +284,20 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
       const activeNav = nav[safeIdx];
       const activeArm = arm[safeIdx];
       
-      setCurrentModeStr(NAV_STATE_MAP[activeNav] || `MODE_${activeNav}`);
+      const phase = vehicleKind === 'vtol'
+        ? vtolPhaseAt(
+            statusCache.fields['vehicle_type']?.[safeIdx],
+            statusCache.fields['in_transition_mode']?.[safeIdx],
+            statusCache.fields['in_transition_to_fw']?.[safeIdx],
+          )
+        : null;
+      setCurrentPhase(phase);
+      setCurrentModeStr(navStateDisplayName(Number(activeNav), vehicleKind, phase));
+      setCurrentModeFull(navStateFullLabel(Number(activeNav), vehicleKind, phase));
       setCurrentArmStr(ARMING_STATE_MAP[activeArm] || `ARMING_${activeArm}`);
       setHasFailsafe(fs ? Number(fs[safeIdx]) === 1 : false);
     }
-  }, [currentTimeUs, isDataLoaded, state.topicCache, state.summary]);
+  }, [currentTimeUs, isDataLoaded, state.topicCache, state.summary, statusCacheKey, vehicleKind]);
 
   // 4. 折線圖與階躍圖繪製
   const renderCharts = useCallback(() => {
@@ -389,7 +439,7 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
     }
 
     // ─── B. 獨立飛行模式與解鎖狀態 step 折線圖 ───
-    const statusCache = state.topicCache['vehicle_status:0'];
+    const statusCache = statusCacheKey ? state.topicCache[statusCacheKey] : undefined;
     if (statusCache && statusCache.count > 0) {
       const nav = statusCache.fields['nav_state'];
       const arm = statusCache.fields['arming_state'];
@@ -428,7 +478,7 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
               stroke: '#10b981',
               font: '10px JetBrains Mono, monospace',
               side: 3,
-              values: (u, vals) => vals.map(v => Number.isInteger(v) ? (NAV_STATE_MAP[v] || `State ${v}`) : '')
+              values: (u, vals) => vals.map(v => Number.isInteger(v) ? navStateDisplayName(v, vehicleKind) : '')
             },
             {
               scale: 'arm',
@@ -551,7 +601,7 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
         failsafeChartRef.current = plot;
       }
     }
-  }, [isDataLoaded, activeTab, hasSetpoint, hasRcChannels, hasInputRc, state.topicCache, state.summary, transitions, currentTimeUs, statusSync, registerWheelZoom]);
+  }, [isDataLoaded, activeTab, hasSetpoint, hasRcChannels, hasInputRc, state.topicCache, state.summary, transitions, currentTimeUs, statusSync, registerWheelZoom, statusCacheKey, vehicleKind]);
 
   useEffect(() => {
     renderCharts();
@@ -594,9 +644,20 @@ export function StatusModePanel({ panelId, currentTimeUs }: StatusModePanelProps
     <div className={styles.root}>
       {/* 頂部 HUD 控制板，顯示當前播放點狀態 */}
       <div className={styles.dashboard}>
-        <div className={styles.hudCard}>
+        <div className={styles.hudCard} title={vehicle.source !== 'none' ? `${state.language === 'en' ? 'Identified from' : '識別依據'}: ${vehicle.source}` : undefined}>
+          <div className={styles.hudKey}>{state.language === 'en' ? 'Vehicle' : '機種'}</div>
+          <div className={styles.hudValue}>
+            {vehicleKindLabel(vehicleKind, state.language)}
+            {vehicle.isTailsitter ? ' (Tailsitter)' : ''}
+          </div>
+          {vehicleKind === 'vtol' && currentPhase && (
+            <div className={styles.hudKey}>{vtolPhaseLabel(currentPhase, state.language)}</div>
+          )}
+        </div>
+        <div className={styles.hudCard} title={currentModeFull || undefined}>
           <div className={styles.hudKey}>{state.language === 'en' ? 'Flight Mode' : '目前飛行模式'}</div>
           <div className={styles.hudValue}>{currentModeStr}</div>
+          {currentModeFull && <div className={styles.hudKey}>{currentModeFull}</div>}
         </div>
         <div className={styles.hudCard}>
           <div className={styles.hudKey}>{state.language === 'en' ? 'Arming State' : '解鎖狀態'}</div>

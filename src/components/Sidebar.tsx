@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useCallback, useRef } from 'react';
 import { useApp } from '../store/appStore';
 import { CHART_COLORS } from '../types/ulog';
+import { vehicleKindLabel } from '../types/flightMode';
 import type { ChartSeries } from '../types/ulog';
 import { QuickPlotPresets } from './QuickPlotPresets';
 import styles from './Sidebar.module.css';
@@ -347,8 +348,14 @@ function MetadataPanel() {
 
   if (!meta || !sum) return <div className={styles.empty}>{state.language === 'en' ? 'No data' : '無資料'}</div>;
 
+  const vehicle = sum.vehicle;
   const rows: [string, string][] = [
     [state.language === 'en' ? 'System Name' : '系統名稱', meta.systemName],
+    ...(vehicle ? [[
+      state.language === 'en' ? 'Vehicle Type' : '機種',
+      `${vehicleKindLabel(vehicle.kind, state.language)}${vehicle.isTailsitter ? ' (Tailsitter)' : ''}`
+        + (vehicle.source !== 'none' ? ` · ${vehicle.source}` : ''),
+    ] as [string, string]] : []),
     [state.language === 'en' ? 'Hardware Ver' : '硬體版本', meta.hardwareVersion],
     [state.language === 'en' ? 'Firmware Ver' : '韌體版本', meta.softwareVersion],
     [state.language === 'en' ? 'Topic Count' : 'Topic 數量', `${sum.topics.length}`],

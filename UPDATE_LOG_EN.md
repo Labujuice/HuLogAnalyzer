@@ -4,6 +4,28 @@ This file is used to document and manage update items prior to every Merge Reque
 
 ---
 
+## [Branch: 1218_flight_mode_vehicle_id] Flight-Mode Encoding Fix + Automatic Vehicle Identification (Cut from main branch `8a953fb`)
+* **Date**: 2026-12-18
+* **Status**: Pending Merge (Bump version to `0.2.7`)
+* **Changelog Details**:
+  * **🐛 Fixed completely shifted flight modes**: the old `NAV_STATE_MAP` numbered mode names sequentially, which does not match PX4 `vehicle_status.nav_state` (`NAVIGATION_STATE_*`) encoding — 14 OFFBOARD showed as AUTO_VTOL_TAKEOFF, 18 AUTO_LAND as AUTO_LAND_ENGINE_FAILURE, 12 DESCEND as AUTO_PRECLAND, and 15 STAB was missing (MODE_15). Now uses the correct encoding (0 MANUAL … 14 OFFBOARD, 15 STAB, 16 RATTITUDE (legacy), 17 AUTO_TAKEOFF, 18 AUTO_LAND, 22 AUTO_VTOL_TAKEOFF, 23–30 EXTERNAL1–8); mode colors remapped accordingly. All three vehicle types share one PX4 encoding; they differ in available modes and user-facing names.
+  * **🛩️ Automatic vehicle identification**: at summary time the parser identifies Multicopter / Fixed-wing / VTOL / Rover from `vehicle_status.is_vtol` → `vehicle_type` (1/2 switching means VTOL) → `system_type` (MAV_TYPE) → `CA_AIRFRAME` / `MAV_TYPE` parameters, showing Unknown instead of guessing when all are absent (a real SITL log has `vehicle_type=0`, so the fallback chain is required). StatusModePanel HUD gains a vehicle card (with VTOL MC/FW/transition phase and identification source); Sidebar metadata gains a vehicle row.
+  * **🏷️ Correct mode names per vehicle**: 0 MANUAL shows as Manual / Stabilized on multicopter (incl. VTOL MC phase) and Manual on fixed-wing (incl. VTOL FW phase); fixed-wing POSCTL shows Position / Cruise. Transition history shows full labels (e.g. `Offboard (OFFBOARD · 14)`), and VTOL phase changes split a history segment even when nav_state is unchanged.
+  * **🔧 Topic-cache field completion fix**: `requestTopicData` used to skip any already-cached topic, so a panel that loaded a field subset first starved later panels needing other fields; it now fetches and merges missing fields.
+  * **🔢 Comprehensive version update to `0.2.7`**:
+    * `package.json`: `0.2.6` → `0.2.7`, plus a new `test:flight-mode` script.
+    * `package-lock.json`: both root entries (top-level and `packages[""]`) `0.2.6` → `0.2.7`; no dependency upgraded.
+    * `src/components/LandingPage.tsx` / `src/components/TopBar.tsx`: UI strings `v1.3.6_20261212` → `v1.3.7_20261218` (both together per README §4).
+    * `UPDATE_LOG.md` / `UPDATE_LOG_EN.md`: this section on top, old version history kept.
+    * `dist/`: rebuilt with `npm run build` and deployed into this branch (relative paths, opens offline by double-clicking); stale hashed assets deleted.
+  * **🧪 Verification**:
+    * New `npm run test:flight-mode`: 5 PASS lines (correct encoding, per-vehicle names, vehicle_status identification, parameter fallbacks, VTOL phase).
+    * `npm run test:wiener` printed 22 PASS lines, all passing; `npm run build` passed (84 modules).
+    * 6 real-log regression: 2 fixed-wing logs identified as fixed_wing (15 correctly Stabilized), 4 multicopter logs as multicopter (14 Offboard, 18 Land, 12 Descend all correct; the SITL one via the system_type fallback).
+    * Not verified: no real VTOL log on hand, so phase switching is covered by synthetic unit tests only; HUD layout not screenshot-verified — please check via the phone preview link.
+
+---
+
 
 ## [Branch: 1212_step_chart_readability] Step-Response Chart Readability Fixes (Cut from main branch `2634d32`)
 * **Date**: 2026-12-12
